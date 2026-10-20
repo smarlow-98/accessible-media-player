@@ -1,12 +1,14 @@
 # Save this file in your repo as: .github/workflows/build.yml
 #
-# Runs when you push a tag like v1.0.0 (and makes a GitHub Release),
+# Runs on every push to main, and when you push a tag like v1.0.0
+# (tags also make a GitHub Release),
 # or manually from the Actions tab ("Run workflow").
 
 name: Build installer
 
 on:
   push:
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
 
