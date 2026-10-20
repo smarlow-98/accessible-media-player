@@ -1,0 +1,120 @@
+# Save this file in your repo as: .github/workflows/build.yml
+#
+# Runs when you push a tag like v1.0.0 (and makes a GitHub Release),
+# or manually from the Actions tab ("Run workflow").
+
+name: Build installer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: AccessibleMediaPlayer
+  VLC_VERSION: "3.0.21"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download VLC engine (so users don't need VLC installed)
+        shell: pwsh
+        run: |
+          $v = $env:VLC_VERSION
+          $url = "https://download.videolan.org/pub/videolan/vlc/$v/win64/vlc-$v-win64.zip"
+          Invoke-WebRequest $url -OutFile vlc.zip
+          Expand-Archive vlc.zip -DestinationPath vlc_extract
+          New-Item -ItemType Directory -Force vlc | Out-Null
+          Copy-Item "vlc_extract/vlc-$v/libvlc.dll" vlc/
+          Copy-Item "vlc_extract/vlc-$v/libvlccore.dll" vlc/
+          Copy-Item "vlc_extract/vlc-$v/plugins" vlc/ -Recurse
+          Copy-Item "vlc_extract/vlc-$v/COPYING.txt" vlc/VLC-LICENSE.txt
+
+      - name: Build program with PyInstaller
+        run: >
+          pyinstaller --noconfirm --windowed
+          --name ${{ env.APP_NAME }}
+          --collect-all accessible_output2
+          --add-data "vlc;vlc"
+          media_player.py
+
+      - name: Work out version number
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $ver = $env:GITHUB_REF_NAME.TrimStart("v") }
+          else { $ver = "0.0.0-dev" }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iss = @'
+          [Setup]
+          AppName=Accessible Media Player
+          AppVersion={#AppVersion}
+          AppPublisher=Accessible Media Player
+          DefaultDirName={autopf}\Accessible Media Player
+          DefaultGroupName=Accessible Media Player
+          OutputDir=installer
+          OutputBaseFilename=AccessibleMediaPlayer-Setup-{#AppVersion}
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequiredOverridesAllowed=dialog
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+
+          [Files]
+          Source: "dist\AccessibleMediaPlayer\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
+          [Icons]
+          Name: "{group}\Accessible Media Player"; Filename: "{app}\AccessibleMediaPlayer.exe"
+          Name: "{group}\Uninstall Accessible Media Player"; Filename: "{uninstallexe}"
+          Name: "{autodesktop}\Accessible Media Player"; Filename: "{app}\AccessibleMediaPlayer.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\AccessibleMediaPlayer.exe"; Description: "Launch Accessible Media Player"; Flags: nowait postinstall skipifsilent
+          '@
+          $iss | Out-File -Encoding utf8 installer.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:APP_VERSION" installer.iss
+
+      - name: Make portable zip
+        shell: pwsh
+        run: Compress-Archive -Path "dist/${{ env.APP_NAME }}/*" -DestinationPath "${{ env.APP_NAME }}-Portable-${{ env.APP_VERSION }}.zip"
+
+      - name: Upload build files
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ env.APP_VERSION }}
+          path: |
+            installer/*.exe
+            *.zip
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer/*.exe
+            *.zip
