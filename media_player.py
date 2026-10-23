@@ -1,27 +1,45 @@
 """
-Accessible Media Player - starter version (Windows)
+Accessible Media Player for Windows
 
-The installer built by GitHub Actions includes VLC's engine, so users need
-nothing else. To run from source:
+A media player built for screen reader users (NVDA, JAWS, Narrator).
+
+The installer built by GitHub Actions includes VLC's engine and FFmpeg, so
+users need nothing else. To run from source:
     - Python 3.10+ (64-bit)
     - Either 64-bit VLC installed, or a 'vlc' folder next to this file
       containing libvlc.dll, libvlccore.dll and the plugins folder
+    - For the file converter: ffmpeg.exe in an 'ffmpeg' folder next to this
+      file, or FFmpeg installed and on your PATH
 The Python packages (wxPython, python-vlc, mutagen, and accessible_output2
 for screen reader speech) are installed automatically on first run.
 
 Keyboard shortcuts (also listed in the menus):
-    Ctrl+O          Open file
-    Ctrl+P          Play / pause
-    Ctrl+Shift+P    Stop
-    Ctrl+Right/Left Seek forward / back 10 seconds
-    Ctrl+Up/Down    Volume up / down
-    Ctrl+T          Announce elapsed and total time
-    Ctrl+I          View and edit tags
+    Ctrl+O              Open files (replaces the playlist)
+    Ctrl+Shift+O        Add files to the playlist
+    Ctrl+L              Open an M3U playlist
+    Ctrl+S              Save the playlist as M3U
+    Ctrl+Shift+C        Convert a file (MP3, WAV, FLAC, M4A, OGG, Opus, MP4, MKV)
+    Ctrl+I              View and edit tags
+    Ctrl+P              Play / pause
+    Ctrl+Shift+P        Stop
+    Ctrl+Shift+Right    Next track
+    Ctrl+Shift+Left     Previous track
+    Ctrl+Right/Left     Seek forward / back 10 seconds
+    Ctrl+Up/Down        Volume up / down
+    Ctrl+T              Announce elapsed and total time
+    Enter               Play the selected playlist item
+    Delete              Remove the selected playlist item
+    Alt+Up/Down         Move the selected playlist item up or down
 """
+import collections
 import importlib.util
 import os
+import re
+import shutil
 import subprocess
 import sys
+import threading
+import urllib.parse
 
 # ---------- first-run setup: install missing packages automatically ----------
 REQUIRED = {"wx": "wxPython", "vlc": "python-vlc", "mutagen": "mutagen"}
@@ -81,6 +99,8 @@ try:
 except Exception:
     _speaker = None
 
+APP_TITLE = "Accessible Media Player"
+
 TAG_FIELDS = [
     ("title", "Title"),
     ("artist", "Artist"),
@@ -91,19 +111,125 @@ TAG_FIELDS = [
     ("tracknumber", "Track number"),
 ]
 
-MEDIA_WILDCARD = (
-    "Media files|*.mp3;*.flac;*.ogg;*.opus;*.m4a;*.aac;*.wav;*.wma;"
-    "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.webm;*.m4v;*.ts|All files (*.*)|*.*"
-)
+MEDIA_EXTS = ("*.mp3;*.flac;*.ogg;*.opus;*.m4a;*.aac;*.wav;*.wma;"
+              "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.webm;*.m4v;*.ts")
+MEDIA_WILDCARD = (f"Media files and playlists|{MEDIA_EXTS};*.m3u;*.m3u8|"
+                  f"Media files|{MEDIA_EXTS}|All files (*.*)|*.*")
+PLAYLIST_WILDCARD = "M3U playlists (*.m3u8;*.m3u)|*.m3u8;*.m3u|All files (*.*)|*.*"
+PLAYLIST_EXTS = (".m3u", ".m3u8")
+
+# label, file extension, FFmpeg settings, whether the audio quality choice applies
+FORMATS = [
+    ("MP3 audio", "mp3", ["-vn", "-c:a", "libmp3lame"], True),
+    ("WAV audio (uncompressed)", "wav", ["-vn", "-c:a", "pcm_s16le"], False),
+    ("FLAC audio (lossless)", "flac", ["-vn", "-c:a", "flac"], False),
+    ("M4A audio (AAC)", "m4a", ["-vn", "-c:a", "aac"], True),
+    ("OGG Vorbis audio", "ogg", ["-vn", "-c:a", "libvorbis"], True),
+    ("Opus audio", "opus", ["-vn", "-c:a", "libopus"], True),
+    ("MP4 video (H.264)", "mp4", ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
+                                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"], False),
+    ("MKV video (H.264)", "mkv", ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
+                                  "-c:a", "aac", "-b:a", "192k"], False),
+]
+BITRATES = [("128 kbps", "128k"), ("192 kbps (recommended)", "192k"),
+            ("256 kbps", "256k"), ("320 kbps (best)", "320k")]
+DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def announce(text):
+    """Have the screen reader speak a message, if speech is available."""
+    if _speaker:
+        try:
+            _speaker.speak(text, interrupt=True)
+        except Exception:
+            pass
 
 
 def fmt_time(ms):
     if ms is None or ms < 0:
         return "0:00"
-    s = ms // 1000
+    s = int(ms) // 1000
     h, rem = divmod(s, 3600)
     m, s = divmod(rem, 60)
     return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
+
+
+def is_url(path):
+    return "://" in path
+
+
+def title_for(path):
+    """A friendly name for a file: 'Title by Artist' from its tags, or its file name."""
+    if is_url(path):
+        return path
+    try:
+        audio = mutagen.File(path, easy=True)
+        if audio is not None and audio.tags is not None:
+            title = (audio.get("title") or [None])[0]
+            artist = (audio.get("artist") or [None])[0]
+            if title:
+                return f"{title} by {artist}" if artist else title
+    except Exception:
+        pass
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def read_m3u(path):
+    """Read an M3U or M3U8 playlist. Returns a list of {"path", "title"} items."""
+    raw = open(path, "rb").read()
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    folder = os.path.dirname(os.path.abspath(path))
+    items, pending_title = [], None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.upper().startswith("#EXTINF"):
+            pending_title = line.split(",", 1)[1].strip() if "," in line else None
+            continue
+        if line.startswith("#"):
+            continue
+        if line.lower().startswith("file:///"):
+            entry = urllib.parse.unquote(line[8:]).replace("/", os.sep)
+        elif is_url(line):
+            entry = line  # internet stream
+        else:
+            entry = line.replace("/", os.sep)
+            if not os.path.isabs(entry):
+                entry = os.path.normpath(os.path.join(folder, entry))
+        items.append({"path": entry, "title": pending_title})
+        pending_title = None
+    return items
+
+
+def write_m3u(path, items):
+    """Save a playlist as M3U (UTF-8), using paths relative to the playlist when possible."""
+    folder = os.path.dirname(os.path.abspath(path))
+    lines = ["#EXTM3U"]
+    for item in items:
+        entry = item["path"]
+        if not is_url(entry):
+            try:
+                entry = os.path.relpath(entry, folder)
+            except ValueError:
+                pass  # on a different drive: keep the full path
+        lines.append(f"#EXTINF:-1,{item['title']}")
+        lines.append(entry)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def find_ffmpeg():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    bundled = os.path.join(base, "ffmpeg", "ffmpeg.exe")
+    if os.path.isfile(bundled):
+        return bundled
+    return shutil.which("ffmpeg")
 
 
 class TagDialog(wx.Dialog):
@@ -179,16 +305,292 @@ class TagDialog(wx.Dialog):
         self.audio.save()
 
 
+
+class ConvertDialog(wx.Dialog):
+    """Converts a file with FFmpeg. Every label is created right before its
+    control so screen readers read them together."""
+
+    def __init__(self, parent, ffmpeg, source=""):
+        super().__init__(parent, title="Convert file",
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.ffmpeg = ffmpeg
+        self.proc = None
+        self.running = False
+        self.cancelled = False
+        self.output_edited = False
+        self.last_announced = 0
+        self.result_path = None
+        self.play_result = False
+
+        grid = wx.FlexGridSizer(cols=3, vgap=8, hgap=8)
+        grid.AddGrowableCol(1)
+
+        grid.Add(wx.StaticText(self, label="Source file:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.source = wx.TextCtrl(self, value=source, size=(420, -1), name="Source file")
+        grid.Add(self.source, 1, wx.EXPAND)
+        self.source_btn = wx.Button(self, label="&Browse for source...")
+        grid.Add(self.source_btn)
+
+        grid.Add(wx.StaticText(self, label="Convert to:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.fmt = wx.Choice(self, choices=[f[0] for f in FORMATS], name="Convert to")
+        self.fmt.SetSelection(0)
+        grid.Add(self.fmt, 1, wx.EXPAND)
+        grid.AddSpacer(0)
+
+        grid.Add(wx.StaticText(self, label="Audio quality:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.quality = wx.Choice(self, choices=[b[0] for b in BITRATES], name="Audio quality")
+        self.quality.SetSelection(1)
+        grid.Add(self.quality, 1, wx.EXPAND)
+        grid.AddSpacer(0)
+
+        grid.Add(wx.StaticText(self, label="Save as:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.output = wx.TextCtrl(self, size=(420, -1), name="Save as")
+        grid.Add(self.output, 1, wx.EXPAND)
+        self.output_btn = wx.Button(self, label="C&hoose where to save...")
+        grid.Add(self.output_btn)
+
+        grid.Add(wx.StaticText(self, label="Progress:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self.gauge = wx.Gauge(self, range=100, name="Conversion progress")
+        grid.Add(self.gauge, 1, wx.EXPAND)
+        grid.AddSpacer(0)
+
+        self.status = wx.StaticText(self, label="Choose a format, then press Convert.")
+        self.convert_btn = wx.Button(self, label="&Convert")
+        self.close_btn = wx.Button(self, wx.ID_CANCEL, "Close")
+        self.convert_btn.SetDefault()
+
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.Add(self.convert_btn, 0, wx.RIGHT, 8)
+        buttons.Add(self.close_btn)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
+        root.Add(self.status, 0, wx.LEFT | wx.RIGHT, 10)
+        root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        self.SetSizerAndFit(root)
+
+        self.source.Bind(wx.EVT_TEXT, lambda e: self.update_output())
+        self.output.Bind(wx.EVT_TEXT, self.on_output_typed)
+        self.fmt.Bind(wx.EVT_CHOICE, self.on_format)
+        self.source_btn.Bind(wx.EVT_BUTTON, self.on_browse_source)
+        self.output_btn.Bind(wx.EVT_BUTTON, self.on_browse_output)
+        self.convert_btn.Bind(wx.EVT_BUTTON, self.on_convert)
+        self.Bind(wx.EVT_BUTTON, self.on_close, id=wx.ID_CANCEL)
+        self.Bind(wx.EVT_CLOSE, self.on_close)
+
+        self.update_output()
+        (self.fmt if source else self.source).SetFocus()
+
+    # ----- choosing files and formats -----
+    def current_format(self):
+        return FORMATS[self.fmt.GetSelection()]
+
+    def update_output(self):
+        src = self.source.GetValue().strip()
+        ext = self.current_format()[1]
+        if self.output_edited:
+            out = self.output.GetValue().strip()
+            if out:
+                self.output.ChangeValue(os.path.splitext(out)[0] + "." + ext)
+            return
+        if not src:
+            self.output.ChangeValue("")
+            return
+        if is_url(src):
+            folder, base = os.path.join(os.path.expanduser("~"), "Music"), "converted"
+        else:
+            folder = os.path.dirname(os.path.abspath(src))
+            base = os.path.splitext(os.path.basename(src))[0]
+        out = os.path.join(folder, f"{base}.{ext}")
+        if not is_url(src) and os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(src)):
+            out = os.path.join(folder, f"{base} (converted).{ext}")
+        self.output.ChangeValue(out)
+
+    def on_output_typed(self, evt):
+        self.output_edited = bool(self.output.GetValue().strip())
+
+    def on_format(self, evt):
+        self.quality.Enable(self.current_format()[3])
+        self.update_output()
+
+    def on_browse_source(self, evt):
+        with wx.FileDialog(self, "Choose a file to convert", wildcard=MEDIA_WILDCARD,
+                           style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.source.SetValue(dlg.GetPath())
+
+    def on_browse_output(self, evt):
+        label, ext = self.current_format()[0], self.current_format()[1]
+        current = self.output.GetValue().strip()
+        with wx.FileDialog(self, "Save the converted file as", wildcard=f"{label} (*.{ext})|*.{ext}",
+                           defaultDir=os.path.dirname(current) if current else "",
+                           defaultFile=os.path.basename(current) if current else "",
+                           style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                path = dlg.GetPath()
+                if not path.lower().endswith("." + ext):
+                    path += "." + ext
+                self.output.ChangeValue(path)
+                self.output_edited = True
+
+    # ----- converting -----
+    def set_running(self, running):
+        self.running = running
+        for ctrl in (self.source, self.source_btn, self.fmt, self.output, self.output_btn,
+                     self.convert_btn):
+            ctrl.Enable(not running)
+        self.quality.Enable(not running and self.current_format()[3])
+        self.close_btn.SetLabel("Cancel conversion" if running else "Close")
+
+    def say(self, text):
+        self.status.SetLabel(text)
+        self.Layout()
+        announce(text)
+
+    def on_convert(self, evt):
+        if self.running:
+            return
+        src = self.source.GetValue().strip()
+        dst = self.output.GetValue().strip()
+        if not src or (not is_url(src) and not os.path.isfile(src)):
+            wx.MessageBox("Choose a source file that exists.", "Convert file", wx.ICON_WARNING, self)
+            return self.source.SetFocus()
+        if not dst:
+            wx.MessageBox("Choose where to save the converted file.", "Convert file",
+                          wx.ICON_WARNING, self)
+            return self.output.SetFocus()
+        if not is_url(src) and os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+            wx.MessageBox("The converted file needs a different name from the source file.",
+                          "Convert file", wx.ICON_WARNING, self)
+            return self.output.SetFocus()
+        if os.path.exists(dst) and wx.MessageBox(
+                f"{os.path.basename(dst)} already exists. Replace it?", "Convert file",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self) != wx.YES:
+            return
+
+        label, ext, args, uses_bitrate = self.current_format()
+        cmd = [self.ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", src] + list(args)
+        if uses_bitrate:
+            cmd += ["-b:a", BITRATES[self.quality.GetSelection()][1]]
+        cmd += ["-map_metadata", "0", "-progress", "pipe:1", "-nostats", dst]
+
+        self.cancelled = False
+        self.last_announced = 0
+        self.gauge.SetValue(0)
+        self.set_running(True)
+        self.close_btn.SetFocus()
+        self.say(f"Converting to {label}. Press Escape to cancel.")
+        threading.Thread(target=self.worker, args=(cmd, dst), daemon=True).start()
+
+    def worker(self, cmd, dst):
+        duration = [None]
+        tail = collections.deque(maxlen=20)
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            wx.CallAfter(self.finished, False, str(e), dst)
+            return
+
+        def read_errors():
+            for line in self.proc.stderr:
+                tail.append(line.rstrip())
+                if duration[0] is None:
+                    m = DURATION_RE.search(line)
+                    if m:
+                        h, mi, s = m.groups()
+                        duration[0] = int(h) * 3600 + int(mi) * 60 + float(s)
+
+        reader = threading.Thread(target=read_errors, daemon=True)
+        reader.start()
+        for line in self.proc.stdout:
+            key, _, value = line.strip().partition("=")
+            if key in ("out_time_us", "out_time_ms") and duration[0]:
+                try:
+                    seconds = int(value) / 1_000_000
+                except ValueError:
+                    continue
+                wx.CallAfter(self.on_progress, max(0, min(99, int(seconds * 100 / duration[0]))))
+        code = self.proc.wait()
+        reader.join(timeout=2)
+        if self.cancelled:
+            wx.CallAfter(self.finished, None, "", dst)
+        elif code == 0:
+            wx.CallAfter(self.finished, True, "", dst)
+        else:
+            wx.CallAfter(self.finished, False, "\n".join(list(tail)[-6:]), dst)
+
+    def on_progress(self, percent):
+        if not self.running:
+            return
+        self.gauge.SetValue(percent)
+        self.status.SetLabel(f"Converting: {percent} percent")
+        if percent >= self.last_announced + 25:  # speak at 25, 50 and 75 percent
+            self.last_announced = percent - percent % 25
+            announce(f"{self.last_announced} percent")
+
+    def remove_partial(self, path):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    def finished(self, ok, error, dst):
+        self.proc = None
+        self.set_running(False)
+        if ok is None:
+            self.remove_partial(dst)
+            self.gauge.SetValue(0)
+            self.say("Conversion cancelled.")
+            self.convert_btn.SetFocus()
+        elif ok:
+            self.gauge.SetValue(100)
+            self.result_path = dst
+            self.say(f"Conversion finished. Saved as {os.path.basename(dst)}.")
+            if wx.MessageBox(f"Conversion finished.\n\nSaved as:\n{dst}\n\n"
+                             "Add it to the playlist and play it now?", "Conversion finished",
+                             wx.YES_NO | wx.ICON_INFORMATION, self) == wx.YES:
+                self.play_result = True
+                self.EndModal(wx.ID_OK)
+            else:
+                self.convert_btn.SetFocus()
+        else:
+            self.remove_partial(dst)
+            self.gauge.SetValue(0)
+            self.say("Conversion failed.")
+            wx.MessageBox(f"The conversion failed.\n\nDetails from FFmpeg:\n{error}",
+                          "Conversion failed", wx.ICON_ERROR, self)
+            self.convert_btn.SetFocus()
+
+    def on_close(self, evt):
+        if self.running:
+            if wx.MessageBox("Cancel the conversion in progress?", "Convert file",
+                             wx.YES_NO | wx.ICON_QUESTION, self) == wx.YES and self.proc:
+                self.cancelled = True
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            return  # the dialog stays open until the cancel completes
+        if self.IsModal():
+            self.EndModal(wx.ID_CANCEL)
+        else:
+            self.Destroy()
+
+
 class PlayerFrame(wx.Frame):
     SEEK_MS = 10_000
     VOLUME_STEP = 5
 
     def __init__(self):
-        super().__init__(None, title="Accessible Media Player", size=(900, 600))
+        super().__init__(None, title=APP_TITLE, size=(950, 650))
         self.instance = vlc.Instance()
         self.player = self.instance.media_player_new()
-        self.current_path = None
-        self.end_announced = False
+        self.playlist = []  # items: {"path": ..., "title": ...}
+        self.index = -1
+        self.end_handled = False
 
         self._build_menu()
         self._build_controls()
@@ -200,13 +602,22 @@ class PlayerFrame(wx.Frame):
         self.timer.Start(500)
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
-        self.speak("Ready. Press Control O to open a file.")
+        self.speak("Ready. Press Control O to open files, or Control L to open a playlist.")
 
-    # ---------- UI ----------
+    @property
+    def current(self):
+        return self.playlist[self.index] if 0 <= self.index < len(self.playlist) else None
+
+    # ---------- interface ----------
     def _build_menu(self):
         bar = wx.MenuBar()
         file_menu = wx.Menu()
-        self._add(file_menu, "&Open...\tCtrl+O", self.on_open)
+        self._add(file_menu, "&Open files...\tCtrl+O", self.on_open)
+        self._add(file_menu, "&Add files to playlist...\tCtrl+Shift+O", self.on_add)
+        self._add(file_menu, "Open &playlist...\tCtrl+L", self.on_open_playlist)
+        self._add(file_menu, "&Save playlist...\tCtrl+S", self.on_save_playlist)
+        file_menu.AppendSeparator()
+        self._add(file_menu, "&Convert file...\tCtrl+Shift+C", self.on_convert)
         self._add(file_menu, "&Tags and file info...\tCtrl+I", self.on_tags)
         file_menu.AppendSeparator()
         self._add(file_menu, "E&xit", lambda e: self.Close(), wx.ID_EXIT)
@@ -214,14 +625,24 @@ class PlayerFrame(wx.Frame):
         play_menu = wx.Menu()
         self._add(play_menu, "&Play/Pause\tCtrl+P", self.on_play_pause)
         self._add(play_menu, "&Stop\tCtrl+Shift+P", self.on_stop)
+        self._add(play_menu, "&Next track\tCtrl+Shift+Right", self.on_next)
+        self._add(play_menu, "Pre&vious track\tCtrl+Shift+Left", self.on_previous)
         self._add(play_menu, "&Forward 10 seconds\tCtrl+Right", lambda e: self.seek(self.SEEK_MS))
         self._add(play_menu, "&Back 10 seconds\tCtrl+Left", lambda e: self.seek(-self.SEEK_MS))
         self._add(play_menu, "Volume &up\tCtrl+Up", lambda e: self.change_volume(self.VOLUME_STEP))
         self._add(play_menu, "Volume &down\tCtrl+Down", lambda e: self.change_volume(-self.VOLUME_STEP))
         self._add(play_menu, "Announce &time\tCtrl+T", self.announce_time)
 
+        list_menu = wx.Menu()
+        self._add(list_menu, "&Play selected item", self.on_list_activate)
+        self._add(list_menu, "&Remove selected item\tDelete", self.on_remove)
+        self._add(list_menu, "Move selected item &up\tAlt+Up", lambda e: self.move_selected(-1))
+        self._add(list_menu, "Move selected item &down\tAlt+Down", lambda e: self.move_selected(1))
+        self._add(list_menu, "&Clear playlist", self.on_clear)
+
         bar.Append(file_menu, "&File")
         bar.Append(play_menu, "&Playback")
+        bar.Append(list_menu, "Play&list")
         self.SetMenuBar(bar)
 
     def _add(self, menu, label, handler, item_id=wx.ID_ANY):
@@ -233,84 +654,204 @@ class PlayerFrame(wx.Frame):
         self.video_panel = wx.Panel(panel)
         self.video_panel.SetBackgroundColour(wx.BLACK)
 
+        list_label = wx.StaticText(panel, label="Playlist:")
+        self.list_box = wx.ListBox(panel, style=wx.LB_SINGLE, name="Playlist")
+        self.list_box.Bind(wx.EVT_LISTBOX_DCLICK, self.on_list_activate)
+        self.list_box.Bind(wx.EVT_KEY_DOWN, self.on_list_key)
+
+        self.prev_btn = wx.Button(panel, label="Previous")
         self.play_btn = wx.Button(panel, label="Play/Pause")
         self.stop_btn = wx.Button(panel, label="Stop")
+        self.next_btn = wx.Button(panel, label="Next")
         pos_lbl = wx.StaticText(panel, label="Position in seconds:")
         self.pos_slider = wx.Slider(panel, value=0, minValue=0, maxValue=1, name="Position in seconds")
         vol_lbl = wx.StaticText(panel, label="Volume:")
         self.vol_slider = wx.Slider(panel, value=80, minValue=0, maxValue=100, name="Volume")
 
+        self.prev_btn.Bind(wx.EVT_BUTTON, self.on_previous)
         self.play_btn.Bind(wx.EVT_BUTTON, self.on_play_pause)
         self.stop_btn.Bind(wx.EVT_BUTTON, self.on_stop)
+        self.next_btn.Bind(wx.EVT_BUTTON, self.on_next)
         self.pos_slider.Bind(wx.EVT_SLIDER, self.on_pos_slider)
         self.vol_slider.Bind(wx.EVT_SLIDER, self.on_vol_slider)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        row.Add(self.play_btn, 0, wx.ALL, 4)
-        row.Add(self.stop_btn, 0, wx.ALL, 4)
+        for btn in (self.prev_btn, self.play_btn, self.stop_btn, self.next_btn):
+            row.Add(btn, 0, wx.ALL, 4)
         row.Add(pos_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 8)
         row.Add(self.pos_slider, 1, wx.EXPAND | wx.ALL, 4)
         row.Add(vol_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 8)
         row.Add(self.vol_slider, 0, wx.ALL, 4)
 
         root = wx.BoxSizer(wx.VERTICAL)
-        root.Add(self.video_panel, 1, wx.EXPAND)
+        root.Add(self.video_panel, 2, wx.EXPAND)
+        root.Add(list_label, 0, wx.LEFT | wx.TOP, 6)
+        root.Add(self.list_box, 1, wx.EXPAND | wx.ALL, 4)
         root.Add(row, 0, wx.EXPAND)
         panel.SetSizer(root)
         self.player.audio_set_volume(80)
-        self.play_btn.SetFocus()
+        self.list_box.SetFocus()
 
     def speak(self, text):
         self.SetStatusText(text, 0)
-        if _speaker:
-            try:
-                _speaker.speak(text, interrupt=True)
-            except Exception:
-                pass
+        announce(text)
 
-    # ---------- playback ----------
-    def load(self, path, start_ms=0, autoplay=True):
-        self.player.set_media(self.instance.media_new(path))
-        self.player.set_hwnd(self.video_panel.GetHandle())
-        self.current_path = path
-        self.end_announced = False
-        self.player.play()
-        if start_ms:
-            wx.CallLater(300, self.player.set_time, start_ms)
-        if not autoplay:
-            wx.CallLater(400, self.player.set_pause, 1)
-        self.SetTitle(f"{os.path.basename(path)} - Accessible Media Player")
+    # ---------- playlist ----------
+    def refresh_list(self):
+        self.list_box.Set([f"{n + 1}. {item['title']}" for n, item in enumerate(self.playlist)])
+        if self.current is not None:
+            self.list_box.SetSelection(self.index)
 
-    def describe(self, path):
-        try:
-            audio = mutagen.File(path, easy=True)
-            title = audio["title"][0] if audio else None
-            artist = audio["artist"][0] if audio and "artist" in audio else None
-        except Exception:
-            title = artist = None
-        name = title or os.path.basename(path)
-        return f"{name} by {artist}" if artist else name
+    def items_from_paths(self, paths):
+        items = []
+        for path in paths:
+            if path.lower().endswith(PLAYLIST_EXTS) and os.path.isfile(path):
+                try:
+                    found = read_m3u(path)
+                except Exception as e:
+                    self.speak(f"Couldn't read playlist {os.path.basename(path)}: {e}")
+                    continue
+            else:
+                found = [{"path": path, "title": None}]
+            for item in found:
+                if not item["title"]:
+                    item["title"] = title_for(item["path"])
+                items.append(item)
+        return items
+
+    def open_paths(self, paths, replace=True):
+        """Add files or playlists. With replace, the playlist is replaced and playback starts."""
+        items = self.items_from_paths(paths)
+        if not items:
+            return self.speak("Nothing to add")
+        if replace:
+            self.player.stop()
+            self.playlist = items
+            self.index = -1
+            self.refresh_list()
+            self.play_index(0)
+        else:
+            start = len(self.playlist)
+            self.playlist.extend(items)
+            self.refresh_list()
+            if self.current is None:
+                return self.play_index(start)
+            self.speak(f"Added {len(items)} {'item' if len(items) == 1 else 'items'} to the playlist")
 
     def on_open(self, evt=None):
-        with wx.FileDialog(self, "Open media file", wildcard=MEDIA_WILDCARD,
+        with wx.FileDialog(self, "Open media files or playlists", wildcard=MEDIA_WILDCARD,
+                           style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_MULTIPLE) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.open_paths(dlg.GetPaths(), replace=True)
+
+    def on_add(self, evt=None):
+        with wx.FileDialog(self, "Add media files or playlists", wildcard=MEDIA_WILDCARD,
+                           style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_MULTIPLE) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self.open_paths(dlg.GetPaths(), replace=False)
+
+    def on_open_playlist(self, evt=None):
+        with wx.FileDialog(self, "Open playlist", wildcard=PLAYLIST_WILDCARD,
                            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dlg:
             if dlg.ShowModal() == wx.ID_OK:
-                self.open_path(dlg.GetPath())
+                self.open_paths([dlg.GetPath()], replace=True)
 
-    def open_path(self, path):
-        self.load(path)
-        self.speak(f"Playing {self.describe(path)}")
+    def on_save_playlist(self, evt=None):
+        if not self.playlist:
+            return self.speak("The playlist is empty")
+        with wx.FileDialog(self, "Save playlist", wildcard=PLAYLIST_WILDCARD,
+                           defaultFile="playlist.m3u8",
+                           style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            path = dlg.GetPath()
+        if not path.lower().endswith(PLAYLIST_EXTS):
+            path += ".m3u8"
+        try:
+            write_m3u(path, self.playlist)
+            self.speak(f"Playlist saved as {os.path.basename(path)}")
+        except Exception as e:
+            wx.MessageBox(f"Couldn't save the playlist: {e}", "Error", wx.ICON_ERROR)
+
+    def on_list_key(self, evt):
+        if evt.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self.on_list_activate()
+        else:
+            evt.Skip()
+
+    def on_list_activate(self, evt=None):
+        sel = self.list_box.GetSelection()
+        if sel != wx.NOT_FOUND:
+            self.play_index(sel)
+
+    def on_remove(self, evt=None):
+        sel = self.list_box.GetSelection()
+        if sel == wx.NOT_FOUND:
+            return self.speak("Nothing selected")
+        removed = self.playlist.pop(sel)
+        if sel == self.index:
+            self.player.stop()
+            self.index = -1
+        elif sel < self.index:
+            self.index -= 1
+        self.refresh_list()
+        if self.playlist:
+            self.list_box.SetSelection(min(sel, len(self.playlist) - 1))
+        self.speak(f"Removed {removed['title']}")
+
+    def move_selected(self, direction):
+        sel = self.list_box.GetSelection()
+        target = sel + direction
+        if sel == wx.NOT_FOUND or not 0 <= target < len(self.playlist):
+            return
+        self.playlist[sel], self.playlist[target] = self.playlist[target], self.playlist[sel]
+        if self.index == sel:
+            self.index = target
+        elif self.index == target:
+            self.index = sel
+        self.refresh_list()
+        self.list_box.SetSelection(target)
+        self.speak(f"Moved to position {target + 1}")
+
+    def on_clear(self, evt=None):
+        self.player.stop()
+        self.playlist = []
+        self.index = -1
+        self.refresh_list()
+        self.SetTitle(APP_TITLE)
+        self.speak("Playlist cleared")
+
+    # ---------- playback ----------
+    def play_index(self, i, start_ms=0, autoplay=True, announce_it=True):
+        if not 0 <= i < len(self.playlist):
+            return
+        item = self.playlist[i]
+        media = self.instance.media_new(item["path"])
+        if start_ms:
+            media.add_option(f":start-time={start_ms / 1000:.3f}")
+        self.player.set_media(media)
+        self.player.set_hwnd(self.video_panel.GetHandle())
+        self.index = i
+        self.end_handled = False
+        self.list_box.SetSelection(i)
+        self.SetTitle(f"{item['title']} - {APP_TITLE}")
+        if autoplay:
+            self.player.play()
+            if announce_it:
+                self.speak(f"Playing {item['title']}")
 
     def on_play_pause(self, evt=None):
-        if not self.current_path:
+        if self.current is None:
+            if self.playlist:
+                sel = self.list_box.GetSelection()
+                return self.play_index(sel if sel != wx.NOT_FOUND else 0)
             return self.on_open()
         if self.player.is_playing():
             self.player.pause()
             self.speak("Paused")
+        elif self.player.get_state() in (vlc.State.Ended, vlc.State.Stopped, vlc.State.Error):
+            self.play_index(self.index)  # finished or stopped: start over
         else:
-            if self.player.get_state() == vlc.State.Ended:
-                self.player.stop()
-                self.end_announced = False
             self.player.play()
             self.speak("Playing")
 
@@ -318,8 +859,23 @@ class PlayerFrame(wx.Frame):
         self.player.stop()
         self.speak("Stopped")
 
+    def on_next(self, evt=None):
+        if self.index + 1 < len(self.playlist):
+            self.play_index(self.index + 1)
+        else:
+            self.speak("End of playlist")
+
+    def on_previous(self, evt=None):
+        if self.current is None:
+            return
+        if self.player.get_time() > 3000 or self.index == 0:
+            self.player.set_time(0)
+            self.speak("Start of track")
+        else:
+            self.play_index(self.index - 1)
+
     def seek(self, delta):
-        if not self.current_path:
+        if self.current is None:
             return
         length = self.player.get_length()
         t = max(0, self.player.get_time() + delta)
@@ -335,7 +891,7 @@ class PlayerFrame(wx.Frame):
         self.speak(f"Volume {v}")
 
     def announce_time(self, evt=None):
-        if not self.current_path:
+        if self.current is None:
             return self.speak("Nothing is playing")
         self.speak(f"{fmt_time(self.player.get_time())} of {fmt_time(self.player.get_length())}")
 
@@ -346,7 +902,7 @@ class PlayerFrame(wx.Frame):
         self.player.audio_set_volume(self.vol_slider.GetValue())
 
     def on_timer(self, evt):
-        if not self.current_path:
+        if self.current is None:
             return
         t, length = self.player.get_time(), self.player.get_length()
         self.SetStatusText(f"{fmt_time(t)} / {fmt_time(length)}", 1)
@@ -355,33 +911,66 @@ class PlayerFrame(wx.Frame):
         if length > 0 and wx.Window.FindFocus() is not self.pos_slider:
             self.pos_slider.SetMax(max(1, length // 1000))
             self.pos_slider.SetValue(max(0, t // 1000))
-        if self.player.get_state() == vlc.State.Ended and not self.end_announced:
-            self.end_announced = True
-            self.speak("End of file")
+        state = self.player.get_state()
+        if state == vlc.State.Ended and not self.end_handled:
+            self.end_handled = True
+            if self.index + 1 < len(self.playlist):
+                self.play_index(self.index + 1)
+            else:
+                self.speak("End of playlist")
+        elif state == vlc.State.Error and not self.end_handled:
+            self.end_handled = True
+            self.speak(f"Couldn't play {self.current['title']}")
 
     # ---------- tags ----------
     def on_tags(self, evt=None):
-        if not self.current_path:
+        item = self.current
+        if item is None:
             return self.speak("Open a file first")
+        if is_url(item["path"]):
+            return self.speak("Internet streams don't have editable tags")
         try:
-            audio = mutagen.File(self.current_path, easy=True)
+            audio = mutagen.File(item["path"], easy=True)
         except Exception as e:
             return wx.MessageBox(f"Couldn't read this file's tags: {e}", "Error", wx.ICON_ERROR)
         if audio is None:
             return wx.MessageBox("Tag editing isn't supported for this file type yet.",
                                  "Tags", wx.ICON_INFORMATION)
-        with TagDialog(self, self.current_path, audio) as dlg:
+        with TagDialog(self, item["path"], audio) as dlg:
             if dlg.ShowModal() != wx.ID_OK:
                 return
             was_playing = self.player.is_playing()
-            pos = self.player.get_time()
+            pos = max(0, self.player.get_time())
             self.player.stop()  # release the file so it can be written
             try:
                 dlg.save()
+                item["title"] = title_for(item["path"])
+                self.refresh_list()
                 self.speak("Tags saved")
             except Exception as e:
                 wx.MessageBox(f"Couldn't save tags: {e}", "Error", wx.ICON_ERROR)
-            self.load(self.current_path, start_ms=pos, autoplay=was_playing)
+            self.play_index(self.index, start_ms=pos, autoplay=was_playing, announce_it=False)
+
+    # ---------- converter ----------
+    def on_convert(self, evt=None):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            wx.MessageBox("The file converter needs FFmpeg. The installer from the GitHub "
+                          "Releases page includes it. If you're running from source, put "
+                          "ffmpeg.exe in an 'ffmpeg' folder next to this file, or install "
+                          "FFmpeg and add it to your PATH.", "FFmpeg not found", wx.ICON_ERROR)
+            return
+        item = self.current
+        source = item["path"] if item else ""
+        dlg = ConvertDialog(self, ffmpeg, source)
+        dlg.ShowModal()
+        play, path = dlg.play_result, dlg.result_path
+        dlg.Destroy()
+        if play and path:
+            start = len(self.playlist)
+            self.playlist.extend(self.items_from_paths([path]))
+            self.refresh_list()
+            self.play_index(start)
 
     def on_close(self, evt):
         self.timer.Stop()
@@ -403,6 +992,7 @@ if __name__ == "__main__":
         sys.exit(1)
     frame = PlayerFrame()
     frame.Show()
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        frame.open_path(sys.argv[1])
+    start_paths = [a for a in sys.argv[1:] if os.path.exists(a) or is_url(a)]
+    if start_paths:
+        frame.open_paths(start_paths, replace=True)
     app.MainLoop()

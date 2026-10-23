@@ -1,0 +1,41 @@
+# Accessible Media Player for Windows
+
+A media player built for screen reader users (NVDA, JAWS, Narrator). It plays nearly any audio or video format using VLC's engine, supports M3U playlists, and includes a file converter. VLC and FFmpeg are bundled with the installer, so nothing else needs to be installed.
+
+## Download
+
+Get the installer or the portable zip from the Releases page.
+
+## Features
+
+- Plays nearly any audio or video format, plus internet streams in playlists
+- Playlist with M3U and M3U8 support: open, save, add, remove and reorder
+- File converter: MP3, WAV, FLAC, M4A (AAC), OGG Vorbis, Opus, MP4 and MKV video
+- View and edit tags (MP3, FLAC, OGG, Opus, M4A)
+- Spoken announcements through your screen reader
+
+## Keyboard shortcuts
+
+- Ctrl+O: open files (replaces the playlist)
+- Ctrl+Shift+O: add files to the playlist
+- Ctrl+L: open an M3U playlist
+- Ctrl+S: save the playlist as M3U
+- Ctrl+Shift+C: convert a file
+- Ctrl+I: view and edit tags and file info
+- Ctrl+P: play or pause
+- Ctrl+Shift+P: stop
+- Ctrl+Shift+Right and Ctrl+Shift+Left: next and previous track
+- Ctrl+Right and Ctrl+Left: skip forward or back 10 seconds
+- Ctrl+Up and Ctrl+Down: volume
+- Ctrl+T: speak the elapsed and total time
+- In the playlist: Enter plays the selected item, Delete removes it, and Alt+Up or Alt+Down moves it
+
+## Building
+
+Every push to main builds the installer automatically with GitHub Actions; download it from the run's Artifacts. Pushing a tag like `v1.0.0` also publishes a Release.
+
+To run from source, install 64-bit Python and 64-bit VLC, then run `python media_player.py`. Missing Python packages install automatically on first run. For the converter, put `ffmpeg.exe` in an `ffmpeg` folder next to the script, or install FFmpeg and add it to your PATH.
+
+## Licenses
+
+The installer includes VLC's engine (LGPL/GPL) and FFmpeg (GPL). Their license files are included alongside them.
