@@ -12,6 +12,10 @@ Get the installer or the portable zip from the Releases page.
 - Playlist with M3U and M3U8 support: open, save, add, remove and reorder
 - File converter: MP3, WAV, FLAC, M4A (AAC), M4B audiobook, OGG Vorbis, Opus, MP4 and MKV video
 - M4B audiobooks, with named bookmarks saved separately for each audiobook
+- Chapter navigation with spoken chapter titles (M4B, MP4, MKV and other files with chapters)
+- Playback speed from 0.5x to 3x, keeping voices at their natural pitch
+- Adjustable short and long jump distances
+- Sleep timer: after a set time, or at the end of the chapter or track
 - View and edit tags (MP3, FLAC, OGG, Opus, M4A, M4B)
 - Spoken announcements through your screen reader
 
@@ -29,12 +33,20 @@ When the program opens, focus starts on the Play/Pause button. The playlist is l
 - Ctrl+P: play or pause
 - Ctrl+Shift+P: stop
 - Ctrl+Shift+Right and Ctrl+Shift+Left: next and previous track
-- Ctrl+Right and Ctrl+Left: skip forward or back 10 seconds
+- Ctrl+Right and Ctrl+Left: long jump forward or back (30 seconds by default)
+- Alt+Right and Alt+Left: short jump forward or back (5 seconds by default)
+- Ctrl+PageDown and Ctrl+PageUp: next and previous chapter
+- Ctrl+Shift+L: chapter list
+- Ctrl+Shift+Up and Ctrl+Shift+Down: faster and slower
+- Ctrl+0: normal speed
+- Ctrl+Shift+T: sleep timer
 - Ctrl+Up and Ctrl+Down: volume
-- Ctrl+T: speak the elapsed and total time
+- Ctrl+T: speak the time, plus the chapter, speed and sleep timer when they apply
 - Ctrl+B: add a bookmark (M4B audiobooks)
 - Ctrl+Shift+B: list, rename, delete or go to the current audiobook's bookmarks
 - In the playlist: Enter plays the selected item, Delete removes it, and Alt+Up or Alt+Down moves it
+
+Jump distances can be changed from the Playback menu (Jump distances). Speed and jump settings are remembered between sessions.
 
 ## Building
 

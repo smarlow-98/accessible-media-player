@@ -24,7 +24,13 @@ Keyboard shortcuts (also listed in the menus):
     Ctrl+Shift+P        Stop
     Ctrl+Shift+Right    Next track
     Ctrl+Shift+Left     Previous track
-    Ctrl+Right/Left     Seek forward / back 10 seconds
+    Ctrl+Right/Left     Long jump forward / back (30 seconds; adjustable)
+    Alt+Right/Left      Short jump forward / back (5 seconds; adjustable)
+    Ctrl+PageDown/Up    Next / previous chapter
+    Ctrl+Shift+L        Chapter list
+    Ctrl+Shift+Up/Down  Faster / slower (0.5x to 3x, natural pitch)
+    Ctrl+0              Normal speed
+    Ctrl+Shift+T        Sleep timer
     Ctrl+Up/Down        Volume up / down
     Ctrl+T              Announce elapsed and total time
     Ctrl+B              Add a bookmark (M4B audiobooks)
@@ -42,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 # ---------- first-run setup: install missing packages automatically ----------
@@ -251,6 +258,102 @@ def save_bookmarks(data):
     with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
     os.replace(path + ".tmp", path)
+
+
+SETTINGS_DEFAULTS = {"jump_short": 5, "jump_long": 30, "speed": 1.0, "announce_chapters": True}
+JUMP_CHOICES = [5, 10, 15, 20, 30, 45, 60, 90, 120, 300]
+SPEED_CHOICES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+SLEEP_CHOICES = [  # label, minutes, or a special kind
+    ("Off", None), ("5 minutes", 5), ("10 minutes", 10), ("15 minutes", 15),
+    ("20 minutes", 20), ("30 minutes", 30), ("45 minutes", 45), ("1 hour", 60),
+    ("1 hour 30 minutes", 90), ("2 hours", 120),
+    ("End of current chapter", "chapter"), ("End of current track", "track"),
+]
+SLEEP_FADE_SECONDS = 8
+
+
+def load_settings():
+    settings = dict(SETTINGS_DEFAULTS)
+    try:
+        with open(os.path.join(settings_folder(), "settings.json"), encoding="utf-8") as f:
+            settings.update(json.load(f))
+    except Exception:
+        pass
+    return settings
+
+
+def save_settings(settings):
+    try:
+        path = os.path.join(settings_folder(), "settings.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=1)
+        os.replace(path + ".tmp", path)
+    except Exception as e:
+        print("Couldn't save settings:", e)
+
+
+def seconds_label(seconds):
+    if seconds % 60 == 0 and seconds >= 60:
+        minutes = seconds // 60
+        return f"{minutes} minute" + ("" if minutes == 1 else "s")
+    return f"{seconds} seconds"
+
+
+def speed_label(rate):
+    text = f"{rate:.2f}".rstrip("0").rstrip(".")
+    return "normal speed" if abs(rate - 1.0) < 0.001 else f"{text} times speed"
+
+
+def parse_ffmetadata_chapters(text):
+    """Chapters from FFmpeg's metadata format, as [{"ms": ..., "title": ...}]."""
+    chapters, current = [], None
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        if line == "[CHAPTER]":
+            current = {"num": 1, "den": 1000, "start": 0, "title": None}
+            chapters.append(current)
+        elif line.startswith("["):
+            current = None
+        elif current is not None and "=" in line:
+            key, value = line.split("=", 1)
+            if key == "TIMEBASE" and "/" in value:
+                num, den = value.split("/", 1)
+                current["num"], current["den"] = int(num), int(den)
+            elif key == "START":
+                current["start"] = int(value)
+            elif key.lower() == "title":
+                current["title"] = re.sub(r"\\(.)", r"\1", value)
+    return [{"ms": int(c["start"] * c["num"] * 1000 / c["den"]), "title": c["title"]}
+            for c in chapters]
+
+
+def read_chapters(path):
+    """Read a file's chapters with FFmpeg (or mutagen as a fallback)."""
+    if is_url(path):
+        return []
+    chapters = []
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-i", path, "-f", "ffmetadata", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            chapters = parse_ffmetadata_chapters(result.stdout)
+        except Exception:
+            chapters = []
+    if not chapters:
+        try:
+            from mutagen.mp4 import MP4
+            chapters = [{"ms": int(c.start * 1000), "title": c.title}
+                        for c in (MP4(path).chapters or [])]
+        except Exception:
+            chapters = []
+    chapters.sort(key=lambda c: c["ms"])
+    for n, c in enumerate(chapters):
+        if not c["title"]:
+            c["title"] = f"Chapter {n + 1}"
+    return chapters if len(chapters) > 1 else []
 
 
 def bookmark_key(path):
@@ -695,6 +798,31 @@ class BookmarksDialog(wx.Dialog):
         announce(f"Deleted {removed['name']}")
 
 
+class JumpDistancesDialog(wx.Dialog):
+    def __init__(self, parent, short, long):
+        super().__init__(parent, title="Jump distances")
+        labels = [seconds_label(s) for s in JUMP_CHOICES]
+        grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=8)
+        grid.Add(wx.StaticText(self, label="Short jump (Alt+Left and Alt+Right):"), 0,
+                 wx.ALIGN_CENTER_VERTICAL)
+        self.short = wx.Choice(self, choices=labels, name="Short jump")
+        grid.Add(self.short)
+        grid.Add(wx.StaticText(self, label="Long jump (Ctrl+Left and Ctrl+Right):"), 0,
+                 wx.ALIGN_CENTER_VERTICAL)
+        self.long = wx.Choice(self, choices=labels, name="Long jump")
+        grid.Add(self.long)
+        self.short.SetSelection(JUMP_CHOICES.index(short) if short in JUMP_CHOICES else 0)
+        self.long.SetSelection(JUMP_CHOICES.index(long) if long in JUMP_CHOICES else 4)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(grid, 0, wx.ALL, 10)
+        root.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, 10)
+        self.SetSizerAndFit(root)
+        self.short.SetFocus()
+
+    def values(self):
+        return JUMP_CHOICES[self.short.GetSelection()], JUMP_CHOICES[self.long.GetSelection()]
+
+
 class PlayerFrame(wx.Frame):
     SEEK_MS = 10_000
     VOLUME_STEP = 5
@@ -702,11 +830,18 @@ class PlayerFrame(wx.Frame):
     def __init__(self):
         super().__init__(None, title=APP_TITLE, size=(950, 650))
         # A shorter read-ahead buffer makes local files start faster.
-        self.instance = vlc.Instance(["--file-caching=150", "--no-video-title-show", "--quiet"])
+        # --audio-time-stretch keeps voices at their natural pitch when the speed changes.
+        self.instance = vlc.Instance(["--file-caching=150", "--no-video-title-show", "--quiet",
+                                      "--audio-time-stretch"])
         self.player = self.instance.media_player_new()
         self.playlist = []  # items: {"path": ..., "title": ...}
         self.index = -1
         self.end_handled = False
+        self.settings = load_settings()
+        self.chapters = []
+        self.last_chapter = None
+        self.sleep = None  # active sleep timer, if any
+        self.fade_volume = None  # volume to restore after the sleep timer fades out
 
         self._build_menu()
         self._build_controls()
@@ -743,15 +878,32 @@ class PlayerFrame(wx.Frame):
         self._add(play_menu, "&Stop\tCtrl+Shift+P", self.on_stop)
         self._add(play_menu, "&Next track\tCtrl+Shift+Right", self.on_next)
         self._add(play_menu, "Pre&vious track\tCtrl+Shift+Left", self.on_previous)
-        self._add(play_menu, "&Forward 10 seconds\tCtrl+Right", lambda e: self.seek(self.SEEK_MS))
-        self._add(play_menu, "&Back 10 seconds\tCtrl+Left", lambda e: self.seek(-self.SEEK_MS))
+        self._add(play_menu, "Long jump &forward\tCtrl+Right", lambda e: self.jump(1, "jump_long"))
+        self._add(play_menu, "Long jump &back\tCtrl+Left", lambda e: self.jump(-1, "jump_long"))
+        self._add(play_menu, "Short jump forw&ard\tAlt+Right", lambda e: self.jump(1, "jump_short"))
+        self._add(play_menu, "Short jump bac&k\tAlt+Left", lambda e: self.jump(-1, "jump_short"))
+        self._add(play_menu, "&Jump distances...", self.on_jump_distances)
         self._add(play_menu, "Volume &up\tCtrl+Up", lambda e: self.change_volume(self.VOLUME_STEP))
         self._add(play_menu, "Volume &down\tCtrl+Down", lambda e: self.change_volume(-self.VOLUME_STEP))
         self._add(play_menu, "Announce &time\tCtrl+T", self.announce_time)
 
-        mark_menu = wx.Menu()
-        self._add(mark_menu, "&Add bookmark...\tCtrl+B", self.on_add_bookmark)
-        self._add(mark_menu, "&List bookmarks...\tCtrl+Shift+B", self.on_list_bookmarks)
+        book_menu = wx.Menu()
+        self._add(book_menu, "&Next chapter\tCtrl+PageDown", self.on_next_chapter)
+        self._add(book_menu, "&Previous chapter\tCtrl+PageUp", self.on_previous_chapter)
+        self._add(book_menu, "&Chapter list...\tCtrl+Shift+L", self.on_chapter_list)
+        item = book_menu.AppendCheckItem(wx.ID_ANY, "&Announce chapter changes")
+        item.Check(bool(self.settings["announce_chapters"]))
+        self.Bind(wx.EVT_MENU, self.on_toggle_chapter_announce, item)
+        book_menu.AppendSeparator()
+        self._add(book_menu, "&Faster\tCtrl+Shift+Up", lambda e: self.change_speed(0.1))
+        self._add(book_menu, "&Slower\tCtrl+Shift+Down", lambda e: self.change_speed(-0.1))
+        self._add(book_menu, "N&ormal speed\tCtrl+0", lambda e: self.set_speed(1.0))
+        self._add(book_menu, "Choose spee&d...", self.on_choose_speed)
+        book_menu.AppendSeparator()
+        self._add(book_menu, "Sleep &timer...\tCtrl+Shift+T", self.on_sleep_timer)
+        book_menu.AppendSeparator()
+        self._add(book_menu, "Add &bookmark...\tCtrl+B", self.on_add_bookmark)
+        self._add(book_menu, "&List bookmarks...\tCtrl+Shift+B", self.on_list_bookmarks)
 
         list_menu = wx.Menu()
         self._add(list_menu, "&Play selected item", self.on_list_activate)
@@ -763,7 +915,7 @@ class PlayerFrame(wx.Frame):
         bar.Append(file_menu, "&File")
         bar.Append(play_menu, "&Playback")
         bar.Append(list_menu, "Play&list")
-        bar.Append(mark_menu, "&Bookmarks")
+        bar.Append(book_menu, "&Audiobook")
         self.SetMenuBar(bar)
 
     def _add(self, menu, label, handler, item_id=wx.ID_ANY):
@@ -989,10 +1141,31 @@ class PlayerFrame(wx.Frame):
         self.end_handled = False
         self.list_box.SetSelection(i)
         self.SetTitle(f"{item['title']} - {APP_TITLE}")
+        self.chapters = item.get("chapters") or []
+        self.last_chapter = None
+        if "chapters" not in item:
+            self.load_chapters(item)
         if autoplay:
             self.player.play()
+            self.apply_speed()
             if announce_it:
                 self.speak(f"Playing {item['title']}")
+
+    def load_chapters(self, item):
+        """Read chapters in the background so playback isn't delayed."""
+        def work():
+            chapters = read_chapters(item["path"])
+            wx.CallAfter(self.chapters_loaded, item, chapters)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def chapters_loaded(self, item, chapters):
+        if not self:
+            return
+        item["chapters"] = chapters
+        if item is self.current:
+            self.chapters = chapters
+            self.last_chapter = self.chapter_at(self.player.get_time()) if chapters else None
 
     def on_play_pause(self, evt=None):
         if self.current is None:
@@ -1007,6 +1180,7 @@ class PlayerFrame(wx.Frame):
             self.play_index(self.index)  # finished or stopped: start over
         else:
             self.player.play()
+            self.apply_speed()
             self.speak("Playing")
 
     def on_stop(self, evt=None):
@@ -1028,15 +1202,186 @@ class PlayerFrame(wx.Frame):
         else:
             self.play_index(self.index - 1)
 
-    def seek(self, delta):
+    def seek(self, delta, message=None):
         if self.current is None:
             return
         length = self.player.get_length()
         t = max(0, self.player.get_time() + delta)
         if length > 0:
             t = min(t, length - 500)
-        self.player.set_time(t)
-        self.speak(fmt_time(t))
+        self.player.set_time(int(t))
+        self.last_chapter = self.chapter_at(t) if self.chapters else None
+        self.speak(f"{message}, {fmt_time(t)}" if message else fmt_time(t))
+
+    def jump(self, direction, setting):
+        seconds = int(self.settings[setting])
+        word = "Forward" if direction > 0 else "Back"
+        self.seek(direction * seconds * 1000, f"{word} {seconds_label(seconds)}")
+
+    def on_jump_distances(self, evt=None):
+        with JumpDistancesDialog(self, self.settings["jump_short"], self.settings["jump_long"]) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            short, long = dlg.values()
+        self.settings["jump_short"], self.settings["jump_long"] = short, long
+        save_settings(self.settings)
+        self.speak(f"Short jump {seconds_label(short)}, long jump {seconds_label(long)}")
+
+    # ----- speed -----
+    def apply_speed(self):
+        rate = float(self.settings["speed"])
+        self.player.set_rate(rate)
+        wx.CallLater(300, lambda: self and self.player.set_rate(rate))  # some files reset it on start
+
+    def set_speed(self, rate):
+        rate = round(max(0.5, min(3.0, rate)), 2)
+        self.settings["speed"] = rate
+        save_settings(self.settings)
+        self.player.set_rate(rate)
+        self.speak(speed_label(rate).capitalize())
+
+    def change_speed(self, delta):
+        self.set_speed(float(self.settings["speed"]) + delta)
+
+    def on_choose_speed(self, evt=None):
+        labels = [speed_label(r).capitalize() for r in SPEED_CHOICES]
+        with wx.SingleChoiceDialog(self, "Playback speed:", "Choose speed", labels) as dlg:
+            current = float(self.settings["speed"])
+            closest = min(range(len(SPEED_CHOICES)), key=lambda n: abs(SPEED_CHOICES[n] - current))
+            dlg.SetSelection(closest)
+            if dlg.ShowModal() == wx.ID_OK:
+                self.set_speed(SPEED_CHOICES[dlg.GetSelection()])
+
+    # ----- chapters -----
+    def chapter_at(self, ms):
+        index = 0
+        for n, chapter in enumerate(self.chapters):
+            if chapter["ms"] <= ms + 250:
+                index = n
+        return index
+
+    def chapter_text(self, n):
+        return f"Chapter {n + 1} of {len(self.chapters)}: {self.chapters[n]['title']}"
+
+    def require_chapters(self):
+        if self.current is None:
+            self.speak("Nothing is playing")
+            return False
+        if not self.chapters:
+            self.speak("This file has no chapters" if "chapters" in self.current
+                       else "Still reading chapters, try again in a moment")
+            return False
+        return True
+
+    def go_to_chapter(self, n):
+        self.last_chapter = n
+        self.go_to(self.chapters[n]["ms"], self.chapter_text(n))
+
+    def on_next_chapter(self, evt=None):
+        if not self.require_chapters():
+            return
+        n = self.chapter_at(self.player.get_time())
+        if n + 1 < len(self.chapters):
+            self.go_to_chapter(n + 1)
+        else:
+            self.speak("This is the last chapter")
+
+    def on_previous_chapter(self, evt=None):
+        if not self.require_chapters():
+            return
+        t = self.player.get_time()
+        n = self.chapter_at(t)
+        # Like a CD player: go to the start of this chapter, or to the previous
+        # one if you're already within 3 seconds of the start.
+        if t - self.chapters[n]["ms"] < 3000 and n > 0:
+            n -= 1
+        self.go_to_chapter(n)
+
+    def on_chapter_list(self, evt=None):
+        if not self.require_chapters():
+            return
+        labels = [f"{n + 1}. {c['title']} ({fmt_time(c['ms'])})" for n, c in enumerate(self.chapters)]
+        with wx.SingleChoiceDialog(self, "Choose a chapter:", "Chapters", labels) as dlg:
+            dlg.SetSelection(self.chapter_at(self.player.get_time()))
+            if dlg.ShowModal() == wx.ID_OK:
+                self.go_to_chapter(dlg.GetSelection())
+
+    def on_toggle_chapter_announce(self, evt):
+        self.settings["announce_chapters"] = evt.IsChecked()
+        save_settings(self.settings)
+        self.speak("Chapter changes will be announced" if evt.IsChecked()
+                   else "Chapter changes won't be announced")
+
+    # ----- sleep timer -----
+    def sleep_status(self):
+        if not self.sleep:
+            return "Sleep timer is off"
+        if self.sleep["kind"] == "time":
+            minutes = max(0, int((self.sleep["deadline"] - time.monotonic() + 59) // 60))
+            return f"Sleep timer: {minutes} minute{'s' if minutes != 1 else ''} left"
+        if self.sleep["kind"] == "chapter":
+            return "Sleep timer: end of this chapter"
+        return "Sleep timer: end of this track"
+
+    def on_sleep_timer(self, evt=None):
+        labels = [label for label, _ in SLEEP_CHOICES]
+        with wx.SingleChoiceDialog(self, f"{self.sleep_status()}.\nStop playback after:",
+                                   "Sleep timer", labels) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            label, value = SLEEP_CHOICES[dlg.GetSelection()]
+        self.cancel_fade()
+        if value is None:
+            self.sleep = None
+            return self.speak("Sleep timer off")
+        if value == "chapter":
+            if not self.chapters:
+                self.speak("This file has no chapters, so the timer will stop at the end of the track")
+                self.sleep = {"kind": "track"}
+                return
+            self.sleep = {"kind": "chapter", "index": self.chapter_at(self.player.get_time())}
+        elif value == "track":
+            self.sleep = {"kind": "track"}
+        else:
+            self.sleep = {"kind": "time", "deadline": time.monotonic() + value * 60}
+        self.speak(f"Sleep timer set: {label.lower()}")
+
+    def cancel_fade(self):
+        if self.fade_volume is not None:
+            self.player.audio_set_volume(self.fade_volume)
+            self.fade_volume = None
+
+    def sleep_now(self):
+        self.sleep = None
+        if self.player.is_playing():
+            self.player.set_pause(1)
+        self.cancel_fade()
+        self.speak("Sleep timer finished. Playback paused.")
+
+    def check_sleep(self):
+        if not self.sleep:
+            return
+        kind = self.sleep["kind"]
+        if kind == "time":
+            remaining = self.sleep["deadline"] - time.monotonic()
+            if remaining <= 0:
+                return self.sleep_now()
+            if remaining <= SLEEP_FADE_SECONDS and self.player.is_playing():
+                if self.fade_volume is None:
+                    self.fade_volume = self.player.audio_get_volume()
+                self.player.audio_set_volume(int(self.fade_volume * remaining / SLEEP_FADE_SECONDS))
+        elif kind == "chapter" and self.player.is_playing() and self.chapters:
+            t = self.player.get_time()
+            n = self.chapter_at(t)
+            target = self.sleep["index"]
+            speed = max(1.0, float(self.settings["speed"]))
+            if n == target:
+                if n + 1 < len(self.chapters) and t >= self.chapters[n + 1]["ms"] - 600:
+                    self.sleep_now()
+            elif n == target + 1 and t - self.chapters[n]["ms"] < 2000 * speed:
+                self.sleep_now()  # just crossed into the next chapter
+            else:
+                self.sleep["index"] = n  # you moved to another chapter: follow it
 
     def change_volume(self, delta):
         v = max(0, min(100, self.player.audio_get_volume() + delta))
@@ -1047,7 +1392,15 @@ class PlayerFrame(wx.Frame):
     def announce_time(self, evt=None):
         if self.current is None:
             return self.speak("Nothing is playing")
-        self.speak(f"{fmt_time(self.player.get_time())} of {fmt_time(self.player.get_length())}")
+        t = self.player.get_time()
+        parts = [f"{fmt_time(t)} of {fmt_time(self.player.get_length())}"]
+        if self.chapters:
+            parts.append(self.chapter_text(self.chapter_at(t)))
+        if abs(float(self.settings["speed"]) - 1.0) > 0.001:
+            parts.append(speed_label(float(self.settings["speed"])))
+        if self.sleep:
+            parts.append(self.sleep_status())
+        self.speak(". ".join(parts))
 
     def on_pos_slider(self, evt):
         self.player.set_time(self.pos_slider.GetValue() * 1000)
@@ -1059,7 +1412,21 @@ class PlayerFrame(wx.Frame):
         if self.current is None:
             return
         t, length = self.player.get_time(), self.player.get_length()
-        self.SetStatusText(f"{fmt_time(t)} / {fmt_time(length)}", 1)
+        status = f"{fmt_time(t)} / {fmt_time(length)}"
+        if abs(float(self.settings["speed"]) - 1.0) > 0.001:
+            status += f", {float(self.settings['speed']):g}x"
+        if self.sleep:
+            status += ", sleep timer on"
+        self.SetStatusText(status, 1)
+        self.check_sleep()
+        if self.chapters and self.player.is_playing():
+            n = self.chapter_at(t)
+            if self.last_chapter is None:
+                self.last_chapter = n
+            elif n != self.last_chapter:
+                self.last_chapter = n
+                if self.settings["announce_chapters"]:
+                    self.speak(self.chapter_text(n))
         # Only move the slider when it isn't focused, so the screen reader
         # doesn't announce a new value every half second while you're on it.
         if length > 0 and wx.Window.FindFocus() is not self.pos_slider:
@@ -1068,7 +1435,10 @@ class PlayerFrame(wx.Frame):
         state = self.player.get_state()
         if state == vlc.State.Ended and not self.end_handled:
             self.end_handled = True
-            if self.index + 1 < len(self.playlist):
+            if self.sleep and self.sleep["kind"] in ("track", "chapter"):
+                self.sleep = None
+                self.speak("Sleep timer finished. Playback stopped.")
+            elif self.index + 1 < len(self.playlist):
                 self.play_index(self.index + 1)
             else:
                 self.speak("End of playlist")
@@ -1128,13 +1498,15 @@ class PlayerFrame(wx.Frame):
         if result == wx.ID_OK and chosen is not None:
             self.go_to(chosen)
 
-    def go_to(self, ms):
+    def go_to(self, ms, message=None):
         state = self.player.get_state()
         if state in (vlc.State.Ended, vlc.State.Stopped, vlc.State.Error, vlc.State.NothingSpecial):
             self.play_index(self.index, start_ms=ms, announce_it=False)
         else:
             self.player.set_time(int(ms))
-        self.speak(f"Moved to {fmt_time(ms)}")
+        if self.chapters:
+            self.last_chapter = self.chapter_at(ms)
+        self.speak(message or f"Moved to {fmt_time(ms)}")
 
     # ---------- tags ----------
     def on_tags(self, evt=None):
