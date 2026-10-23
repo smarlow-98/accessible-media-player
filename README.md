@@ -10,11 +10,15 @@ Get the installer or the portable zip from the Releases page.
 
 - Plays nearly any audio or video format, plus internet streams in playlists
 - Playlist with M3U and M3U8 support: open, save, add, remove and reorder
-- File converter: MP3, WAV, FLAC, M4A (AAC), OGG Vorbis, Opus, MP4 and MKV video
-- View and edit tags (MP3, FLAC, OGG, Opus, M4A)
+- File converter: MP3, WAV, FLAC, M4A (AAC), M4B audiobook, OGG Vorbis, Opus, MP4 and MKV video
+- M4B audiobooks, with named bookmarks saved separately for each audiobook
+- View and edit tags (MP3, FLAC, OGG, Opus, M4A, M4B)
 - Spoken announcements through your screen reader
 
 ## Keyboard shortcuts
+
+When the program opens, focus starts on the Play/Pause button. The playlist is last in the Tab order.
+
 
 - Ctrl+O: open files (replaces the playlist)
 - Ctrl+Shift+O: add files to the playlist
@@ -28,6 +32,8 @@ Get the installer or the portable zip from the Releases page.
 - Ctrl+Right and Ctrl+Left: skip forward or back 10 seconds
 - Ctrl+Up and Ctrl+Down: volume
 - Ctrl+T: speak the elapsed and total time
+- Ctrl+B: add a bookmark (M4B audiobooks)
+- Ctrl+Shift+B: list, rename, delete or go to the current audiobook's bookmarks
 - In the playlist: Enter plays the selected item, Delete removes it, and Alt+Up or Alt+Down moves it
 
 ## Building

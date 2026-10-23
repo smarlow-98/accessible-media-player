@@ -70,6 +70,20 @@ jobs:
           --add-data "ffmpeg;ffmpeg"
           media_player.py
 
+      - name: Build VLC plugin cache (makes playback start faster)
+        shell: pwsh
+        run: |
+          $gen = "vlc_extract/vlc-$env:VLC_VERSION/vlc-cache-gen.exe"
+          $plugins = Get-ChildItem "dist/${{ env.APP_NAME }}" -Recurse -Directory -Filter plugins |
+            Where-Object { $_.Parent.Name -eq "vlc" } | Select-Object -First 1
+          if ((Test-Path $gen) -and $plugins) {
+            & $gen $plugins.FullName
+            if (Test-Path (Join-Path $plugins.FullName "plugins.dat")) { "Plugin cache created" }
+            else { "Warning: plugin cache was not created" }
+          } else {
+            "Warning: couldn't find vlc-cache-gen.exe or the plugins folder; skipping"
+          }
+
       - name: Work out version number
         shell: pwsh
         run: |

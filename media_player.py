@@ -27,12 +27,15 @@ Keyboard shortcuts (also listed in the menus):
     Ctrl+Right/Left     Seek forward / back 10 seconds
     Ctrl+Up/Down        Volume up / down
     Ctrl+T              Announce elapsed and total time
+    Ctrl+B              Add a bookmark (M4B audiobooks)
+    Ctrl+Shift+B        List bookmarks for the current M4B audiobook
     Enter               Play the selected playlist item
     Delete              Remove the selected playlist item
     Alt+Up/Down         Move the selected playlist item up or down
 """
 import collections
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -111,7 +114,7 @@ TAG_FIELDS = [
     ("tracknumber", "Track number"),
 ]
 
-MEDIA_EXTS = ("*.mp3;*.flac;*.ogg;*.opus;*.m4a;*.aac;*.wav;*.wma;"
+MEDIA_EXTS = ("*.mp3;*.flac;*.ogg;*.opus;*.m4a;*.m4b;*.aac;*.wav;*.wma;"
               "*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.webm;*.m4v;*.ts")
 MEDIA_WILDCARD = (f"Media files and playlists|{MEDIA_EXTS};*.m3u;*.m3u8|"
                   f"Media files|{MEDIA_EXTS}|All files (*.*)|*.*")
@@ -124,6 +127,7 @@ FORMATS = [
     ("WAV audio (uncompressed)", "wav", ["-vn", "-c:a", "pcm_s16le"], False),
     ("FLAC audio (lossless)", "flac", ["-vn", "-c:a", "flac"], False),
     ("M4A audio (AAC)", "m4a", ["-vn", "-c:a", "aac"], True),
+    ("M4B audiobook (AAC)", "m4b", ["-vn", "-c:a", "aac", "-f", "mp4"], True),
     ("OGG Vorbis audio", "ogg", ["-vn", "-c:a", "libvorbis"], True),
     ("Opus audio", "opus", ["-vn", "-c:a", "libopus"], True),
     ("MP4 video (H.264)", "mp4", ["-c:v", "libx264", "-preset", "medium", "-crf", "23",
@@ -222,6 +226,35 @@ def write_m3u(path, items):
         lines.append(entry)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def is_m4b(path):
+    return not is_url(path) and path.lower().endswith(".m4b")
+
+
+def settings_folder():
+    folder = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "AccessibleMediaPlayer")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def load_bookmarks():
+    try:
+        with open(os.path.join(settings_folder(), "bookmarks.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_bookmarks(data):
+    path = os.path.join(settings_folder(), "bookmarks.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def bookmark_key(path):
+    return os.path.normcase(os.path.abspath(path))
 
 
 def find_ffmpeg():
@@ -580,13 +613,96 @@ class ConvertDialog(wx.Dialog):
             self.Destroy()
 
 
+class BookmarksDialog(wx.Dialog):
+    """Lists the bookmarks for one audiobook. Enter goes to the selected one."""
+
+    def __init__(self, parent, title, marks):
+        super().__init__(parent, title=f"Bookmarks - {title}",
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.marks = marks  # list of {"ms": ..., "name": ...}, edited in place
+        self.chosen = None
+        label = wx.StaticText(self, label="Bookmarks:")
+        self.list_box = wx.ListBox(self, size=(420, 220), name="Bookmarks")
+        self.go_btn = wx.Button(self, label="&Go to bookmark")
+        self.rename_btn = wx.Button(self, label="&Rename")
+        self.delete_btn = wx.Button(self, label="&Delete")
+        close_btn = wx.Button(self, wx.ID_CANCEL, "Close")
+        self.go_btn.SetDefault()
+
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        for b in (self.go_btn, self.rename_btn, self.delete_btn, close_btn):
+            row.Add(b, 0, wx.RIGHT, 6)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(label, 0, wx.LEFT | wx.TOP, 10)
+        root.Add(self.list_box, 1, wx.EXPAND | wx.ALL, 10)
+        root.Add(row, 0, wx.ALL, 10)
+        self.SetSizerAndFit(root)
+
+        self.go_btn.Bind(wx.EVT_BUTTON, self.on_go)
+        self.rename_btn.Bind(wx.EVT_BUTTON, self.on_rename)
+        self.delete_btn.Bind(wx.EVT_BUTTON, self.on_delete)
+        self.list_box.Bind(wx.EVT_LISTBOX_DCLICK, self.on_go)
+        self.list_box.Bind(wx.EVT_KEY_DOWN, self.on_key)
+        self.refresh()
+        self.list_box.SetFocus()
+
+    def refresh(self, select=0):
+        self.marks.sort(key=lambda m: m["ms"])
+        self.list_box.Set([f"{fmt_time(m['ms'])}, {m['name']}" for m in self.marks])
+        has = bool(self.marks)
+        for b in (self.go_btn, self.rename_btn, self.delete_btn):
+            b.Enable(has)
+        if has:
+            self.list_box.SetSelection(max(0, min(select, len(self.marks) - 1)))
+
+    def selected(self):
+        n = self.list_box.GetSelection()
+        return n if n != wx.NOT_FOUND else None
+
+    def on_key(self, evt):
+        key = evt.GetKeyCode()
+        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self.on_go()
+        elif key == wx.WXK_DELETE:
+            self.on_delete()
+        elif key == wx.WXK_F2:
+            self.on_rename()
+        else:
+            evt.Skip()
+
+    def on_go(self, evt=None):
+        n = self.selected()
+        if n is not None:
+            self.chosen = self.marks[n]["ms"]
+            self.EndModal(wx.ID_OK)
+
+    def on_rename(self, evt=None):
+        n = self.selected()
+        if n is None:
+            return
+        with wx.TextEntryDialog(self, "Bookmark name:", "Rename bookmark",
+                                self.marks[n]["name"]) as dlg:
+            if dlg.ShowModal() == wx.ID_OK and dlg.GetValue().strip():
+                self.marks[n]["name"] = dlg.GetValue().strip()
+                self.refresh(n)
+
+    def on_delete(self, evt=None):
+        n = self.selected()
+        if n is None:
+            return
+        removed = self.marks.pop(n)
+        self.refresh(n)
+        announce(f"Deleted {removed['name']}")
+
+
 class PlayerFrame(wx.Frame):
     SEEK_MS = 10_000
     VOLUME_STEP = 5
 
     def __init__(self):
         super().__init__(None, title=APP_TITLE, size=(950, 650))
-        self.instance = vlc.Instance()
+        # A shorter read-ahead buffer makes local files start faster.
+        self.instance = vlc.Instance(["--file-caching=150", "--no-video-title-show", "--quiet"])
         self.player = self.instance.media_player_new()
         self.playlist = []  # items: {"path": ..., "title": ...}
         self.index = -1
@@ -633,6 +749,10 @@ class PlayerFrame(wx.Frame):
         self._add(play_menu, "Volume &down\tCtrl+Down", lambda e: self.change_volume(-self.VOLUME_STEP))
         self._add(play_menu, "Announce &time\tCtrl+T", self.announce_time)
 
+        mark_menu = wx.Menu()
+        self._add(mark_menu, "&Add bookmark...\tCtrl+B", self.on_add_bookmark)
+        self._add(mark_menu, "&List bookmarks...\tCtrl+Shift+B", self.on_list_bookmarks)
+
         list_menu = wx.Menu()
         self._add(list_menu, "&Play selected item", self.on_list_activate)
         self._add(list_menu, "&Remove selected item\tDelete", self.on_remove)
@@ -643,6 +763,7 @@ class PlayerFrame(wx.Frame):
         bar.Append(file_menu, "&File")
         bar.Append(play_menu, "&Playback")
         bar.Append(list_menu, "Play&list")
+        bar.Append(mark_menu, "&Bookmarks")
         self.SetMenuBar(bar)
 
     def _add(self, menu, label, handler, item_id=wx.ID_ANY):
@@ -654,19 +775,20 @@ class PlayerFrame(wx.Frame):
         self.video_panel = wx.Panel(panel)
         self.video_panel.SetBackgroundColour(wx.BLACK)
 
-        list_label = wx.StaticText(panel, label="Playlist:")
-        self.list_box = wx.ListBox(panel, style=wx.LB_SINGLE, name="Playlist")
-        self.list_box.Bind(wx.EVT_LISTBOX_DCLICK, self.on_list_activate)
-        self.list_box.Bind(wx.EVT_KEY_DOWN, self.on_list_key)
-
-        self.prev_btn = wx.Button(panel, label="Previous")
+        # Controls are created in Tab order: Play/Pause first, the playlist last.
         self.play_btn = wx.Button(panel, label="Play/Pause")
         self.stop_btn = wx.Button(panel, label="Stop")
+        self.prev_btn = wx.Button(panel, label="Previous")
         self.next_btn = wx.Button(panel, label="Next")
         pos_lbl = wx.StaticText(panel, label="Position in seconds:")
         self.pos_slider = wx.Slider(panel, value=0, minValue=0, maxValue=1, name="Position in seconds")
         vol_lbl = wx.StaticText(panel, label="Volume:")
         self.vol_slider = wx.Slider(panel, value=80, minValue=0, maxValue=100, name="Volume")
+
+        list_label = wx.StaticText(panel, label="Playlist:")
+        self.list_box = wx.ListBox(panel, style=wx.LB_SINGLE, name="Playlist")
+        self.list_box.Bind(wx.EVT_LISTBOX_DCLICK, self.on_list_activate)
+        self.list_box.Bind(wx.EVT_KEY_DOWN, self.on_list_key)
 
         self.prev_btn.Bind(wx.EVT_BUTTON, self.on_previous)
         self.play_btn.Bind(wx.EVT_BUTTON, self.on_play_pause)
@@ -676,7 +798,7 @@ class PlayerFrame(wx.Frame):
         self.vol_slider.Bind(wx.EVT_SLIDER, self.on_vol_slider)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        for btn in (self.prev_btn, self.play_btn, self.stop_btn, self.next_btn):
+        for btn in (self.play_btn, self.stop_btn, self.prev_btn, self.next_btn):
             row.Add(btn, 0, wx.ALL, 4)
         row.Add(pos_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 8)
         row.Add(self.pos_slider, 1, wx.EXPAND | wx.ALL, 4)
@@ -690,7 +812,7 @@ class PlayerFrame(wx.Frame):
         root.Add(row, 0, wx.EXPAND)
         panel.SetSizer(root)
         self.player.audio_set_volume(80)
-        self.list_box.SetFocus()
+        self.play_btn.SetFocus()
 
     def speak(self, text):
         self.SetStatusText(text, 0)
@@ -715,9 +837,39 @@ class PlayerFrame(wx.Frame):
                 found = [{"path": path, "title": None}]
             for item in found:
                 if not item["title"]:
-                    item["title"] = title_for(item["path"])
+                    # Show the file name for now; the real title is read in the
+                    # background so playback can start right away.
+                    path = item["path"]
+                    item["title"] = path if is_url(path) else os.path.splitext(os.path.basename(path))[0]
+                    item["needs_title"] = not is_url(path)
                 items.append(item)
         return items
+
+    def fill_titles(self, items):
+        """Read titles from tags in the background, then update the playlist."""
+        todo = [item for item in items if item.pop("needs_title", False)]
+        if not todo:
+            return
+
+        def work():
+            results = [(item, title_for(item["path"])) for item in todo]
+            wx.CallAfter(self.apply_titles, results)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_titles(self, results):
+        if not self:  # window already closed
+            return
+        positions = {id(item): n for n, item in enumerate(self.playlist)}
+        for item, title in results:
+            if title == item["title"]:
+                continue
+            item["title"] = title
+            n = positions.get(id(item))
+            if n is not None:
+                self.list_box.SetString(n, f"{n + 1}. {title}")
+        if self.current is not None:
+            self.SetTitle(f"{self.current['title']} - {APP_TITLE}")
 
     def open_paths(self, paths, replace=True):
         """Add files or playlists. With replace, the playlist is replaced and playback starts."""
@@ -730,10 +882,12 @@ class PlayerFrame(wx.Frame):
             self.index = -1
             self.refresh_list()
             self.play_index(0)
+            self.fill_titles(items)
         else:
             start = len(self.playlist)
             self.playlist.extend(items)
             self.refresh_list()
+            self.fill_titles(items)
             if self.current is None:
                 return self.play_index(start)
             self.speak(f"Added {len(items)} {'item' if len(items) == 1 else 'items'} to the playlist")
@@ -922,6 +1076,66 @@ class PlayerFrame(wx.Frame):
             self.end_handled = True
             self.speak(f"Couldn't play {self.current['title']}")
 
+    # ---------- bookmarks (M4B audiobooks only) ----------
+    def current_m4b(self):
+        item = self.current
+        if item is None:
+            self.speak("Nothing is playing")
+            return None
+        if not is_m4b(item["path"]):
+            self.speak("Bookmarks are available for M4B audiobooks")
+            return None
+        return item
+
+    def on_add_bookmark(self, evt=None):
+        item = self.current_m4b()
+        if item is None:
+            return
+        ms = max(0, self.player.get_time())
+        with wx.TextEntryDialog(self, f"Name for the bookmark at {fmt_time(ms)}:",
+                                "Add bookmark", f"Bookmark at {fmt_time(ms)}") as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            name = dlg.GetValue().strip() or f"Bookmark at {fmt_time(ms)}"
+        data = load_bookmarks()
+        data.setdefault(bookmark_key(item["path"]), []).append({"ms": int(ms), "name": name})
+        try:
+            save_bookmarks(data)
+            self.speak(f"Bookmark added at {fmt_time(ms)}")
+        except Exception as e:
+            wx.MessageBox(f"Couldn't save the bookmark: {e}", "Error", wx.ICON_ERROR)
+
+    def on_list_bookmarks(self, evt=None):
+        item = self.current_m4b()
+        if item is None:
+            return
+        data = load_bookmarks()
+        key = bookmark_key(item["path"])
+        marks = data.get(key, [])
+        if not marks:
+            return self.speak("No bookmarks for this audiobook yet. Press Control B to add one.")
+        with BookmarksDialog(self, item["title"], marks) as dlg:
+            result = dlg.ShowModal()
+            chosen = dlg.chosen
+        if marks:
+            data[key] = marks
+        else:
+            data.pop(key, None)
+        try:
+            save_bookmarks(data)
+        except Exception as e:
+            wx.MessageBox(f"Couldn't save bookmarks: {e}", "Error", wx.ICON_ERROR)
+        if result == wx.ID_OK and chosen is not None:
+            self.go_to(chosen)
+
+    def go_to(self, ms):
+        state = self.player.get_state()
+        if state in (vlc.State.Ended, vlc.State.Stopped, vlc.State.Error, vlc.State.NothingSpecial):
+            self.play_index(self.index, start_ms=ms, announce_it=False)
+        else:
+            self.player.set_time(int(ms))
+        self.speak(f"Moved to {fmt_time(ms)}")
+
     # ---------- tags ----------
     def on_tags(self, evt=None):
         item = self.current
@@ -968,9 +1182,11 @@ class PlayerFrame(wx.Frame):
         dlg.Destroy()
         if play and path:
             start = len(self.playlist)
-            self.playlist.extend(self.items_from_paths([path]))
+            new_items = self.items_from_paths([path])
+            self.playlist.extend(new_items)
             self.refresh_list()
             self.play_index(start)
+            self.fill_titles(new_items)
 
     def on_close(self, evt):
         self.timer.Stop()
