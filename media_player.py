@@ -31,6 +31,7 @@ Keyboard shortcuts (also listed in the menus):
     Ctrl+Shift+Up/Down  Faster / slower (0.5x to 3x, natural pitch)
     Ctrl+0              Normal speed
     Ctrl+Shift+T        Sleep timer
+    Ctrl+1 / Ctrl+2     Show the player / show the library
     Ctrl+Up/Down        Volume up / down
     Ctrl+T              Announce elapsed and total time
     Ctrl+B              Add a bookmark (M4B audiobooks)
@@ -43,6 +44,7 @@ import collections
 import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -50,6 +52,15 @@ import sys
 import threading
 import time
 import urllib.parse
+
+_STARTUP_START = time.perf_counter()
+_startup_steps = []
+
+
+def startup_step(name):
+    """Record how long startup takes; written to startup-log.txt in the settings folder."""
+    _startup_steps.append(f"{time.perf_counter() - _STARTUP_START:6.2f}s  {name}")
+
 
 # ---------- first-run setup: install missing packages automatically ----------
 REQUIRED = {"wx": "wxPython", "vlc": "python-vlc", "mutagen": "mutagen"}
@@ -103,11 +114,20 @@ try:
 except (ImportError, OSError, FileNotFoundError):
     vlc = None  # VLC itself isn't installed; handled at startup
 
-try:
-    from accessible_output2.outputs.auto import Auto
-    _speaker = Auto()
-except Exception:
-    _speaker = None
+startup_step("Python libraries loaded")
+
+# Screen reader speech is connected after the window appears (see init_speech),
+# because finding NVDA, JAWS and the Windows voices can take a moment.
+_speaker = None
+
+
+def init_speech():
+    global _speaker
+    try:
+        from accessible_output2.outputs.auto import Auto
+        _speaker = Auto()
+    except Exception:
+        _speaker = None
 
 APP_TITLE = "Accessible Media Player"
 
@@ -279,6 +299,8 @@ def load_settings():
             settings.update(json.load(f))
     except Exception:
         pass
+    if "library_folders" not in settings:
+        settings["library_folders"] = default_library_folders()
     return settings
 
 
@@ -798,6 +820,535 @@ class BookmarksDialog(wx.Dialog):
         announce(f"Deleted {removed['name']}")
 
 
+# ---------- media library ----------
+AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".m4b", ".aac", ".wav", ".wma",
+              ".aif", ".aiff", ".ape", ".wv", ".mka"}
+VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".ts", ".mpg",
+              ".mpeg", ".flv", ".3gp"}
+LIBRARY_VIEWS = [  # label, key, label for the group list
+    ("Songs", "songs", None),
+    ("Artists", "artists", "Artists"),
+    ("Albums", "albums", "Albums"),
+    ("Genres", "genres", "Genres"),
+    ("Audiobooks", "audiobooks", None),
+    ("Videos", "videos", None),
+    ("Playlists", "playlists", "Playlists"),
+    ("Recently added", "recent", None),
+]
+SKIP_FOLDERS = {"$recycle.bin", "system volume information"}
+
+
+def default_library_folders():
+    home = os.path.expanduser("~")
+    return [p for p in (os.path.join(home, "Music"), os.path.join(home, "Videos")) if os.path.isdir(p)]
+
+
+def tag_value(audio, *keys):
+    for key in keys:
+        try:
+            value = audio[key]
+        except Exception:
+            continue
+        if isinstance(value, list):
+            value = value[0] if value else ""
+        value = str(value).strip()
+        if value:
+            return value
+    return ""
+
+
+def tag_number(text):
+    try:
+        return int(str(text).split("/")[0].strip() or 0)
+    except ValueError:
+        return 0
+
+
+def read_track_info(path):
+    ext = os.path.splitext(path)[1].lower()
+    info = {"path": path, "title": os.path.splitext(os.path.basename(path))[0], "artist": "",
+            "album": "", "albumartist": "", "genre": "", "track": 0, "disc": 0, "year": "",
+            "length": 0, "kind": "video" if ext in VIDEO_EXTS else "music"}
+    try:
+        audio = mutagen.File(path, easy=True)
+    except Exception:
+        audio = None
+    if audio is not None:
+        info["length"] = int(getattr(audio.info, "length", 0) or 0)
+        if audio.tags is not None:
+            info["title"] = tag_value(audio, "title", "Title") or info["title"]
+            info["artist"] = tag_value(audio, "artist", "Author", "WM/AlbumArtist")
+            info["album"] = tag_value(audio, "album", "WM/AlbumTitle")
+            info["albumartist"] = tag_value(audio, "albumartist", "WM/AlbumArtist")
+            info["genre"] = tag_value(audio, "genre", "WM/Genre")
+            info["track"] = tag_number(tag_value(audio, "tracknumber", "WM/TrackNumber"))
+            info["disc"] = tag_number(tag_value(audio, "discnumber", "WM/PartOfSet"))
+            info["year"] = tag_value(audio, "date", "WM/Year")[:4]
+    genre = info["genre"].lower()
+    if info["kind"] == "music" and (ext == ".m4b" or "audiobook" in genre or genre in ("spoken word", "speech")):
+        info["kind"] = "audiobook"
+    return info
+
+
+def track_title(track):
+    return f"{track['title']} by {track['artist']}" if track.get("artist") else track["title"]
+
+
+def album_order(track):
+    return (track["album"].lower(), track["disc"], track["track"], track["title"].lower())
+
+
+def load_library_cache():
+    try:
+        with open(os.path.join(settings_folder(), "library.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        return {t["path"]: t for t in data.get("tracks", [])}, data.get("playlists", [])
+    except Exception:
+        return {}, []
+
+
+def save_library_cache(tracks, playlists):
+    try:
+        path = os.path.join(settings_folder(), "library.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "tracks": list(tracks.values()), "playlists": playlists}, f)
+        os.replace(path + ".tmp", path)
+    except Exception as e:
+        print("Couldn't save the library:", e)
+
+
+class TrackList(wx.ListCtrl):
+    """A fast list of tracks with Title, Artist, Album and Length columns."""
+
+    COLUMNS = [("Title", 280), ("Artist", 190), ("Album", 190), ("Length", 70)]
+
+    def __init__(self, parent):
+        super().__init__(parent, style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL,
+                         name="Tracks")
+        for n, (label, width) in enumerate(self.COLUMNS):
+            self.InsertColumn(n, label, width=width)
+        self.tracks = []
+
+    def set_tracks(self, tracks):
+        self.tracks = tracks
+        self.SetItemCount(len(tracks))
+        self.Refresh()
+        if tracks:
+            self.Select(0)
+            self.Focus(0)
+
+    def OnGetItemText(self, item, column):
+        if not 0 <= item < len(self.tracks):
+            return ""
+        t = self.tracks[item]
+        if column == 0:
+            return t["title"]
+        if column == 1:
+            return t["artist"] or t["albumartist"]
+        if column == 2:
+            return t["album"]
+        return fmt_time(t["length"] * 1000) if t["length"] else ""
+
+    def selected(self):
+        n = self.GetFirstSelected()
+        return n if n >= 0 else None
+
+
+class LibraryFoldersDialog(wx.Dialog):
+    def __init__(self, parent, folders):
+        super().__init__(parent, title="Library folders")
+        self.folders = list(folders)
+        label = wx.StaticText(self, label="Folders in your library:")
+        self.list_box = wx.ListBox(self, choices=self.folders, size=(460, 160), name="Library folders")
+        add_btn = wx.Button(self, label="&Add folder...")
+        remove_btn = wx.Button(self, label="&Remove folder")
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(add_btn, 0, wx.RIGHT, 6)
+        row.Add(remove_btn)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(label, 0, wx.LEFT | wx.TOP, 10)
+        root.Add(self.list_box, 1, wx.EXPAND | wx.ALL, 10)
+        root.Add(row, 0, wx.LEFT | wx.RIGHT, 10)
+        root.Add(self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, 10)
+        self.SetSizerAndFit(root)
+        add_btn.Bind(wx.EVT_BUTTON, self.on_add)
+        remove_btn.Bind(wx.EVT_BUTTON, self.on_remove)
+        if self.folders:
+            self.list_box.SetSelection(0)
+        self.list_box.SetFocus()
+
+    def on_add(self, evt):
+        with wx.DirDialog(self, "Choose a folder to add to your library",
+                          style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                path = dlg.GetPath()
+                if path not in self.folders:
+                    self.folders.append(path)
+                    self.list_box.Append(path)
+                self.list_box.SetSelection(self.folders.index(path))
+                announce(f"Added {path}")
+
+    def on_remove(self, evt):
+        n = self.list_box.GetSelection()
+        if n == wx.NOT_FOUND:
+            return
+        removed = self.folders.pop(n)
+        self.list_box.Delete(n)
+        if self.folders:
+            self.list_box.SetSelection(min(n, len(self.folders) - 1))
+        announce(f"Removed {removed}")
+
+
+class LibraryPanel(wx.Panel):
+    """iTunes-style library: browse by songs, artists, albums, genres,
+    audiobooks, videos, playlists or recently added, with search."""
+
+    def __init__(self, parent, frame):
+        super().__init__(parent)
+        self.frame = frame
+        self.tracks = {}
+        self.playlists = []
+        self.scanning = False
+        self.groups = []
+        self.search_timer = None
+
+        view_lbl = wx.StaticText(self, label="Browse by:")
+        self.view = wx.Choice(self, choices=[v[0] for v in LIBRARY_VIEWS], name="Browse by")
+        self.view.SetSelection(0)
+        search_lbl = wx.StaticText(self, label="Search library:")
+        self.search = wx.TextCtrl(self, name="Search library")
+        self.group_label = wx.StaticText(self, label="Artists:")
+        self.group_list = wx.ListBox(self, name="Artists")
+        tracks_lbl = wx.StaticText(self, label="Tracks:")
+        self.track_list = TrackList(self)
+        self.play_btn = wx.Button(self, label="Play selected")
+        self.play_all_btn = wx.Button(self, label="Play all")
+        self.shuffle_btn = wx.Button(self, label="Shuffle all")
+        self.add_btn = wx.Button(self, label="Add to playlist")
+        self.folders_btn = wx.Button(self, label="Library folders...")
+        self.rescan_btn = wx.Button(self, label="Rescan library")
+        self.status = wx.StaticText(self, label="Loading library...")
+
+        top = wx.BoxSizer(wx.HORIZONTAL)
+        top.Add(view_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        top.Add(self.view, 0, wx.RIGHT, 16)
+        top.Add(search_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        top.Add(self.search, 1)
+        self.group_box = wx.BoxSizer(wx.VERTICAL)
+        self.group_box.Add(self.group_label, 0, wx.BOTTOM, 4)
+        self.group_box.Add(self.group_list, 1, wx.EXPAND)
+        track_box = wx.BoxSizer(wx.VERTICAL)
+        track_box.Add(tracks_lbl, 0, wx.BOTTOM, 4)
+        track_box.Add(self.track_list, 1, wx.EXPAND)
+        middle = wx.BoxSizer(wx.HORIZONTAL)
+        middle.Add(self.group_box, 1, wx.EXPAND | wx.RIGHT, 8)
+        middle.Add(track_box, 3, wx.EXPAND)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        for b in (self.play_btn, self.play_all_btn, self.shuffle_btn, self.add_btn,
+                  self.folders_btn, self.rescan_btn):
+            buttons.Add(b, 0, wx.RIGHT, 6)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(top, 0, wx.EXPAND | wx.ALL, 8)
+        root.Add(middle, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        root.Add(buttons, 0, wx.ALL, 8)
+        root.Add(self.status, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.SetSizer(root)
+
+        self.view.Bind(wx.EVT_CHOICE, lambda e: self.refresh_view())
+        self.search.Bind(wx.EVT_TEXT, self.on_search)
+        self.group_list.Bind(wx.EVT_LISTBOX, lambda e: self.show_group())
+        self.group_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda e: self.play_tracks(self.track_list.tracks))
+        self.group_list.Bind(wx.EVT_KEY_DOWN, self.on_group_key)
+        self.track_list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, lambda e: self.play_selected())
+        self.track_list.Bind(wx.EVT_CONTEXT_MENU, self.on_track_menu)
+        self.play_btn.Bind(wx.EVT_BUTTON, lambda e: self.play_selected())
+        self.play_all_btn.Bind(wx.EVT_BUTTON, lambda e: self.play_tracks(self.track_list.tracks))
+        self.shuffle_btn.Bind(wx.EVT_BUTTON, lambda e: self.play_tracks(self.track_list.tracks, shuffle=True))
+        self.add_btn.Bind(wx.EVT_BUTTON, lambda e: self.add_selected())
+        self.folders_btn.Bind(wx.EVT_BUTTON, self.on_folders)
+        self.rescan_btn.Bind(wx.EVT_BUTTON, lambda e: self.start_scan(announce_result=True))
+
+        # Load the saved library in the background, then check for changes.
+        threading.Thread(target=self._load_cache, daemon=True).start()
+
+    # ----- loading and scanning -----
+    def _load_cache(self):
+        tracks, playlists = load_library_cache()
+        wx.CallAfter(self._cache_loaded, tracks, playlists)
+
+    def _cache_loaded(self, tracks, playlists):
+        if not self:
+            return
+        self.tracks, self.playlists = tracks, playlists
+        self.refresh_view()
+        self.update_status()
+        wx.CallLater(1500, self.start_scan)  # look for new or changed files shortly after launch
+
+    def update_status(self, prefix=""):
+        counts = collections.Counter(t["kind"] for t in self.tracks.values())
+        text = (f"{counts['music']} songs, {counts['audiobook']} audiobooks, "
+                f"{counts['video']} videos, {len(self.playlists)} playlists")
+        if not self.frame.settings["library_folders"]:
+            text = "No library folders yet. Choose Library folders to add one."
+        self.status.SetLabel(prefix + text)
+        return text
+
+    def start_scan(self, announce_result=False):
+        if not self or self.scanning:
+            return
+        folders = [f for f in self.frame.settings["library_folders"] if os.path.isdir(f)]
+        self.scanning = True
+        self.rescan_btn.Disable()
+        self.status.SetLabel("Scanning library...")
+        if announce_result:
+            announce("Scanning library")
+        old = dict(self.tracks)
+
+        def work():
+            new, playlists, count = {}, set(), 0
+            for folder in folders:
+                for root, dirs, files in os.walk(folder):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_FOLDERS]
+                    for name in files:
+                        ext = os.path.splitext(name)[1].lower()
+                        path = os.path.join(root, name)
+                        if ext in PLAYLIST_EXTS:
+                            playlists.add(path)
+                            continue
+                        if ext not in AUDIO_EXTS and ext not in VIDEO_EXTS:
+                            continue
+                        try:
+                            st = os.stat(path)
+                        except OSError:
+                            continue
+                        prev = old.get(path)
+                        if prev and prev.get("mtime") == st.st_mtime and prev.get("size") == st.st_size:
+                            new[path] = prev
+                        else:
+                            info = read_track_info(path)
+                            info.update(mtime=st.st_mtime, size=st.st_size,
+                                        added=prev.get("added", time.time()) if prev else time.time())
+                            new[path] = info
+                        count += 1
+                        if count % 250 == 0:
+                            wx.CallAfter(self._scan_progress, count)
+                        if count % 25 == 0:
+                            time.sleep(0.001)  # stay responsive while scanning
+            playlists = sorted(playlists, key=lambda p: os.path.basename(p).lower())
+            save_library_cache(new, playlists)
+            wx.CallAfter(self._scan_done, new, playlists, announce_result)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _scan_progress(self, count):
+        if self:
+            self.status.SetLabel(f"Scanning library: {count} files checked...")
+
+    def _scan_done(self, tracks, playlists, announce_result):
+        if not self:
+            return
+        self.scanning = False
+        self.rescan_btn.Enable()
+        changed = (set(tracks) != set(self.tracks) or playlists != self.playlists
+                   or any(tracks[p] is not self.tracks.get(p) for p in tracks))
+        self.tracks, self.playlists = tracks, playlists
+        if changed:
+            self.refresh_view(keep_position=True)
+        text = self.update_status()
+        if announce_result:
+            announce(f"Library updated. {text}")
+
+    def on_folders(self, evt):
+        with LibraryFoldersDialog(self, self.frame.settings["library_folders"]) as dlg:
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            self.frame.settings["library_folders"] = dlg.folders
+        save_settings(self.frame.settings)
+        self.start_scan(announce_result=True)
+
+    # ----- browsing -----
+    def view_key(self):
+        return LIBRARY_VIEWS[self.view.GetSelection()][1]
+
+    def matches(self, track, query):
+        return (query in track["title"].lower() or query in track["artist"].lower()
+                or query in track["album"].lower() or query in track["albumartist"].lower()
+                or query in track["genre"].lower())
+
+    def on_search(self, evt):
+        if self.search_timer:
+            self.search_timer.Stop()
+        self.search_timer = wx.CallLater(300, self.refresh_view)
+
+    def refresh_view(self, keep_position=False):
+        if not self:
+            return
+        key = self.view_key()
+        query = self.search.GetValue().strip().lower()
+        everything = list(self.tracks.values())
+        if query:
+            everything = [t for t in everything if self.matches(t, query)]
+        music = [t for t in everything if t["kind"] == "music"]
+
+        if key == "songs":
+            return self.set_groups(None, sorted(music, key=lambda t: t["title"].lower()), keep_position)
+        if key == "audiobooks":
+            books = [t for t in everything if t["kind"] == "audiobook"]
+            return self.set_groups(None, sorted(books, key=lambda t: t["title"].lower()), keep_position)
+        if key == "videos":
+            videos = [t for t in everything if t["kind"] == "video"]
+            return self.set_groups(None, sorted(videos, key=lambda t: t["title"].lower()), keep_position)
+        if key == "recent":
+            recent = sorted(everything, key=lambda t: t.get("added", 0), reverse=True)[:300]
+            return self.set_groups(None, recent, keep_position)
+        if key == "playlists":
+            names = [p for p in self.playlists
+                     if not query or query in os.path.basename(p).lower()]
+            groups = [(os.path.splitext(os.path.basename(p))[0], p) for p in names]
+            return self.set_groups(groups, None, keep_position)
+
+        grouped = collections.defaultdict(list)
+        for t in music:
+            if key == "artists":
+                name = t["albumartist"] or t["artist"] or "Unknown artist"
+            elif key == "albums":
+                artist = t["albumartist"] or t["artist"]
+                name = (t["album"] or "Unknown album") + (f", {artist}" if artist else "")
+            else:
+                name = t["genre"] or "Unknown genre"
+            grouped[name].append(t)
+        groups = []
+        for name in sorted(grouped, key=str.lower):
+            tracks = sorted(grouped[name], key=album_order)
+            groups.append((name, tracks))
+        all_label = {"artists": "All artists", "albums": "All albums", "genres": "All genres"}[key]
+        groups.insert(0, (all_label, sorted(music, key=lambda t: (
+            (t["albumartist"] or t["artist"]).lower(),) + album_order(t))))
+        self.set_groups(groups, None, keep_position)
+
+    def set_groups(self, groups, tracks, keep_position=False):
+        old_group = self.group_list.GetStringSelection() if keep_position else None
+        old_track = self.track_list.selected() if keep_position else None
+        if groups is None:
+            self.groups = []
+            self.group_label.Hide()
+            self.group_list.Hide()
+            self.Layout()
+            self.track_list.set_tracks(tracks)
+            if old_track is not None and old_track < len(tracks):
+                self.select_track(old_track)
+            return
+        label = next(v[2] for v in LIBRARY_VIEWS if v[1] == self.view_key())
+        self.group_label.SetLabel(f"{label}:")
+        self.group_list.SetName(label)
+        self.group_label.Show()
+        self.group_list.Show()
+        self.Layout()
+        self.groups = groups
+        labels = []
+        for name, content in groups:
+            if isinstance(content, str):  # a playlist file
+                labels.append(name)
+            else:
+                labels.append(f"{name} ({len(content)} track{'s' if len(content) != 1 else ''})")
+        self.group_list.Set(labels)
+        if not groups:
+            self.track_list.set_tracks([])
+            return
+        index = 0
+        if old_group:
+            base = old_group.rsplit(" (", 1)[0]
+            for n, (name, _) in enumerate(groups):
+                if name == base:
+                    index = n
+                    break
+        self.group_list.SetSelection(index)
+        self.show_group()
+        if old_track is not None and old_track < len(self.track_list.tracks):
+            self.select_track(old_track)
+
+    def select_track(self, n):
+        self.track_list.Select(n)
+        self.track_list.Focus(n)
+
+    def show_group(self):
+        n = self.group_list.GetSelection()
+        if n == wx.NOT_FOUND or n >= len(self.groups):
+            return
+        content = self.groups[n][1]
+        if isinstance(content, str):  # playlist: read it now
+            tracks = []
+            try:
+                for entry in read_m3u(content):
+                    known = self.tracks.get(entry["path"])
+                    if known:
+                        tracks.append(known)
+                    else:
+                        name = entry["title"] or os.path.splitext(os.path.basename(entry["path"]))[0]
+                        tracks.append({"path": entry["path"], "title": name, "artist": "",
+                                       "album": "", "albumartist": "", "genre": "", "track": 0,
+                                       "disc": 0, "length": 0, "kind": "music"})
+            except Exception as e:
+                announce(f"Couldn't read playlist: {e}")
+            content = tracks
+        self.track_list.set_tracks(content)
+
+    def on_group_key(self, evt):
+        if evt.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self.play_tracks(self.track_list.tracks)
+        else:
+            evt.Skip()
+
+    # ----- playing -----
+    def items_for(self, tracks):
+        return [{"path": t["path"], "title": track_title(t)} for t in tracks]
+
+    def play_tracks(self, tracks, start=0, shuffle=False):
+        if not tracks:
+            return self.frame.speak("Nothing to play")
+        tracks = list(tracks)
+        if shuffle:
+            random.shuffle(tracks)
+            start = 0
+        self.frame.play_list(self.items_for(tracks), start,
+                             show_video=tracks[start].get("kind") == "video")
+
+    def play_selected(self):
+        n = self.track_list.selected()
+        if n is None:
+            return self.frame.speak("Nothing selected")
+        self.play_tracks(self.track_list.tracks, n)
+
+    def add_selected(self):
+        n = self.track_list.selected()
+        if n is None:
+            return self.frame.speak("Nothing selected")
+        self.frame.append_items(self.items_for([self.track_list.tracks[n]]))
+
+    def on_track_menu(self, evt):
+        n = self.track_list.selected()
+        if n is None:
+            return
+        track = self.track_list.tracks[n]
+        menu = wx.Menu()
+        play = menu.Append(wx.ID_ANY, "Play")
+        add = menu.Append(wx.ID_ANY, "Add to playlist")
+        folder = menu.Append(wx.ID_ANY, "Open file location")
+        self.Bind(wx.EVT_MENU, lambda e: self.play_selected(), play)
+        self.Bind(wx.EVT_MENU, lambda e: self.add_selected(), add)
+        self.Bind(wx.EVT_MENU, lambda e: subprocess.Popen(f'explorer /select,"{track["path"]}"'), folder)
+        self.track_list.PopupMenu(menu)
+        menu.Destroy()
+
+    def focus_default(self):
+        if self.group_list.IsShown() and self.group_list.GetCount():
+            self.group_list.SetFocus()
+        elif self.track_list.tracks:
+            self.track_list.SetFocus()
+        else:
+            self.view.SetFocus()
+
+
 class JumpDistancesDialog(wx.Dialog):
     def __init__(self, parent, short, long):
         super().__init__(parent, title="Jump distances")
@@ -827,12 +1378,9 @@ class PlayerFrame(wx.Frame):
     SEEK_MS = 10_000
     VOLUME_STEP = 5
 
-    def __init__(self):
-        super().__init__(None, title=APP_TITLE, size=(950, 650))
-        # A shorter read-ahead buffer makes local files start faster.
-        # --audio-time-stretch keeps voices at their natural pitch when the speed changes.
-        self.instance = vlc.Instance(["--file-caching=150", "--no-video-title-show", "--quiet",
-                                      "--audio-time-stretch"])
+    def __init__(self, instance):
+        super().__init__(None, title=APP_TITLE, size=(1000, 700))
+        self.instance = instance
         self.player = self.instance.media_player_new()
         self.playlist = []  # items: {"path": ..., "title": ...}
         self.index = -1
@@ -853,7 +1401,18 @@ class PlayerFrame(wx.Frame):
         self.timer.Start(500)
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
-        self.speak("Ready. Press Control O to open files, or Control L to open a playlist.")
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_char_hook)
+        wx.CallLater(50, self.finish_startup)
+
+    def finish_startup(self):
+        init_speech()
+        startup_step("Screen reader speech connected")
+        self.speak("Ready. Press Control O to open files, or Control 2 for your library.")
+        try:
+            with open(os.path.join(settings_folder(), "startup-log.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(_startup_steps) + "\n")
+        except Exception:
+            pass
 
     @property
     def current(self):
@@ -876,12 +1435,14 @@ class PlayerFrame(wx.Frame):
         play_menu = wx.Menu()
         self._add(play_menu, "&Play/Pause\tCtrl+P", self.on_play_pause)
         self._add(play_menu, "&Stop\tCtrl+Shift+P", self.on_stop)
-        self._add(play_menu, "&Next track\tCtrl+Shift+Right", self.on_next)
-        self._add(play_menu, "Pre&vious track\tCtrl+Shift+Left", self.on_previous)
-        self._add(play_menu, "Long jump &forward\tCtrl+Right", lambda e: self.jump(1, "jump_long"))
-        self._add(play_menu, "Long jump &back\tCtrl+Left", lambda e: self.jump(-1, "jump_long"))
-        self._add(play_menu, "Short jump forw&ard\tAlt+Right", lambda e: self.jump(1, "jump_short"))
-        self._add(play_menu, "Short jump bac&k\tAlt+Left", lambda e: self.jump(-1, "jump_short"))
+        # These shortcuts are handled in on_char_hook, so they still work as
+        # normal editing keys while you're typing in the library search box.
+        self._add(play_menu, "&Next track (Ctrl+Shift+Right)", self.on_next)
+        self._add(play_menu, "Pre&vious track (Ctrl+Shift+Left)", self.on_previous)
+        self._add(play_menu, "Long jump &forward (Ctrl+Right)", lambda e: self.jump(1, "jump_long"))
+        self._add(play_menu, "Long jump &back (Ctrl+Left)", lambda e: self.jump(-1, "jump_long"))
+        self._add(play_menu, "Short jump forw&ard (Alt+Right)", lambda e: self.jump(1, "jump_short"))
+        self._add(play_menu, "Short jump bac&k (Alt+Left)", lambda e: self.jump(-1, "jump_short"))
         self._add(play_menu, "&Jump distances...", self.on_jump_distances)
         self._add(play_menu, "Volume &up\tCtrl+Up", lambda e: self.change_volume(self.VOLUME_STEP))
         self._add(play_menu, "Volume &down\tCtrl+Down", lambda e: self.change_volume(-self.VOLUME_STEP))
@@ -907,12 +1468,19 @@ class PlayerFrame(wx.Frame):
 
         list_menu = wx.Menu()
         self._add(list_menu, "&Play selected item", self.on_list_activate)
-        self._add(list_menu, "&Remove selected item\tDelete", self.on_remove)
-        self._add(list_menu, "Move selected item &up\tAlt+Up", lambda e: self.move_selected(-1))
-        self._add(list_menu, "Move selected item &down\tAlt+Down", lambda e: self.move_selected(1))
+        self._add(list_menu, "&Remove selected item (Delete)", self.on_remove)
+        self._add(list_menu, "Move selected item &up (Alt+Up)", lambda e: self.move_selected(-1))
+        self._add(list_menu, "Move selected item &down (Alt+Down)", lambda e: self.move_selected(1))
         self._add(list_menu, "&Clear playlist", self.on_clear)
 
+        view_menu = wx.Menu()
+        self._add(view_menu, "&Player\tCtrl+1", lambda e: self.show_page(0))
+        self._add(view_menu, "&Library\tCtrl+2", lambda e: self.show_page(1))
+        self._add(view_menu, "&Rescan library", lambda e: self.library.start_scan(announce_result=True))
+        self._add(view_menu, "Library &folders...", lambda e: self.library.on_folders(None))
+
         bar.Append(file_menu, "&File")
+        bar.Append(view_menu, "&View")
         bar.Append(play_menu, "&Playback")
         bar.Append(list_menu, "Play&list")
         bar.Append(book_menu, "&Audiobook")
@@ -923,7 +1491,8 @@ class PlayerFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, handler, item)
 
     def _build_controls(self):
-        panel = wx.Panel(self)
+        self.notebook = wx.Notebook(self)
+        panel = wx.Panel(self.notebook)
         self.video_panel = wx.Panel(panel)
         self.video_panel.SetBackgroundColour(wx.BLACK)
 
@@ -963,12 +1532,63 @@ class PlayerFrame(wx.Frame):
         root.Add(self.list_box, 1, wx.EXPAND | wx.ALL, 4)
         root.Add(row, 0, wx.EXPAND)
         panel.SetSizer(root)
+        self.library = LibraryPanel(self.notebook, self)
+        self.notebook.AddPage(panel, "Player")
+        self.notebook.AddPage(self.library, "Library")
         self.player.audio_set_volume(80)
         self.play_btn.SetFocus()
 
     def speak(self, text):
         self.SetStatusText(text, 0)
         announce(text)
+
+    def show_page(self, n):
+        self.notebook.SetSelection(n)
+        if n == 0:
+            self.play_btn.SetFocus()
+            self.speak("Player")
+        else:
+            self.library.focus_default()
+            self.speak("Library")
+
+    def play_list(self, items, start=0, show_video=False):
+        """Replace the playlist with these items and play from 'start' (used by the library)."""
+        self.player.stop()
+        self.playlist = list(items)
+        self.index = -1
+        self.refresh_list()
+        if show_video:
+            self.notebook.SetSelection(0)
+        self.play_index(start)
+
+    def append_items(self, items):
+        start = len(self.playlist)
+        self.playlist.extend(items)
+        self.refresh_list()
+        if self.current is None:
+            self.play_index(start)
+        else:
+            self.speak(f"Added {items[0]['title']} to the playlist" if len(items) == 1
+                       else f"Added {len(items)} items to the playlist")
+
+    def on_char_hook(self, evt):
+        key, mods = evt.GetKeyCode(), evt.GetModifiers()
+        focus = wx.Window.FindFocus()
+        typing = isinstance(focus, wx.TextCtrl)
+        arrows = (wx.WXK_LEFT, wx.WXK_RIGHT)
+        if key in arrows and mods in (wx.MOD_CONTROL, wx.MOD_CONTROL | wx.MOD_SHIFT, wx.MOD_ALT) and not typing:
+            direction = 1 if key == wx.WXK_RIGHT else -1
+            if mods == wx.MOD_CONTROL:
+                return self.jump(direction, "jump_long")
+            if mods == wx.MOD_ALT:
+                return self.jump(direction, "jump_short")
+            return self.on_next() if direction > 0 else self.on_previous()
+        if focus is self.list_box:
+            if key == wx.WXK_DELETE and mods == wx.MOD_NONE:
+                return self.on_remove()
+            if key in (wx.WXK_UP, wx.WXK_DOWN) and mods == wx.MOD_ALT:
+                return self.move_selected(-1 if key == wx.WXK_UP else 1)
+        evt.Skip()
 
     # ---------- playlist ----------
     def refresh_list(self):
@@ -1570,7 +2190,12 @@ class PlayerFrame(wx.Frame):
 
 if __name__ == "__main__":
     app = wx.App()
-    if vlc is None or vlc.Instance() is None:
+    # VLC is started once and shared. --audio-time-stretch keeps voices at
+    # their natural pitch when the speed changes.
+    instance = vlc.Instance(["--file-caching=150", "--no-video-title-show", "--quiet",
+                             "--audio-time-stretch"]) if vlc is not None else None
+    startup_step("VLC engine started")
+    if instance is None:
         wx.MessageBox(
             "The VLC playback engine wasn't found. Use the installer from the "
             "GitHub Releases page, or, if running from source, install 64-bit VLC "
@@ -1578,8 +2203,9 @@ if __name__ == "__main__":
             "next to this file.",
             "VLC not found", wx.ICON_ERROR)
         sys.exit(1)
-    frame = PlayerFrame()
+    frame = PlayerFrame(instance)
     frame.Show()
+    startup_step("Window shown")
     start_paths = [a for a in sys.argv[1:] if os.path.exists(a) or is_url(a)]
     if start_paths:
         frame.open_paths(start_paths, replace=True)

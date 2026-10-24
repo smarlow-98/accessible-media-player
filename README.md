@@ -8,6 +8,7 @@ Get the installer or the portable zip from the Releases page.
 
 ## Features
 
+- Library browser like iTunes: browse by songs, artists, albums, genres, audiobooks, videos, playlists or recently added, with search
 - Plays nearly any audio or video format, plus internet streams in playlists
 - Playlist with M3U and M3U8 support: open, save, add, remove and reorder
 - File converter: MP3, WAV, FLAC, M4A (AAC), M4B audiobook, OGG Vorbis, Opus, MP4 and MKV video
@@ -41,12 +42,17 @@ When the program opens, focus starts on the Play/Pause button. The playlist is l
 - Ctrl+0: normal speed
 - Ctrl+Shift+T: sleep timer
 - Ctrl+Up and Ctrl+Down: volume
+- Ctrl+1 and Ctrl+2: switch between the player and the library
 - Ctrl+T: speak the time, plus the chapter, speed and sleep timer when they apply
 - Ctrl+B: add a bookmark (M4B audiobooks)
 - Ctrl+Shift+B: list, rename, delete or go to the current audiobook's bookmarks
 - In the playlist: Enter plays the selected item, Delete removes it, and Alt+Up or Alt+Down moves it
 
 Jump distances can be changed from the Playback menu (Jump distances). Speed and jump settings are remembered between sessions.
+
+## Library
+
+Press Ctrl+2 to open the library. Choose how to browse in "Browse by", type in "Search library" to filter, then use the lists: Enter on an artist, album, genre or playlist plays all of it, and Enter on a track plays from that track. The context menu (Applications key or Shift+F10) on a track also offers Add to playlist and Open file location. The library starts with your Music and Videos folders; use "Library folders" to add or remove folders. New and changed files are picked up automatically each time the program starts.
 
 ## Building
 
