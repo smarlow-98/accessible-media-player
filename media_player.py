@@ -147,18 +147,147 @@ except (ImportError, OSError, FileNotFoundError):
 
 startup_step("Python libraries loaded")
 
-# Screen reader speech is connected after the window appears (see init_speech),
-# because finding NVDA, JAWS and the Windows voices can take a moment.
+# ---------- screen reader speech ----------
+# The program looks at which screen reader is actually running (NVDA, then
+# JAWS, then Narrator) and talks only to that one, which is much faster than
+# trying every screen reader and Windows voice in turn.
+import ctypes
+from ctypes import wintypes
+
 _speaker = None
+_speaker_name = None
+_last_reader_check = 0.0
+_main_hwnd = None
 
 
-def init_speech():
-    global _speaker
+def running_process_names():
+    """Names of running programs, in lower case (for example 'nvda.exe')."""
+    names = set()
+    if os.name != "nt":
+        return names
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)  # 2 = all processes
+    if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+        return names
     try:
-        from accessible_output2.outputs.auto import Auto
-        _speaker = Auto()
-    except Exception:
-        _speaker = None
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            names.add(entry.szExeFile.lower())
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return names
+
+
+class NVDAOutput:
+    """Talks to NVDA directly through its controller DLL."""
+
+    def __init__(self):
+        name = "nvdaControllerClient64.dll" if ctypes.sizeof(ctypes.c_void_p) == 8 else "nvdaControllerClient32.dll"
+        folders = []
+        if hasattr(sys, "_MEIPASS"):
+            folders.append(os.path.join(sys._MEIPASS, "accessible_output2", "lib"))
+        spec = importlib.util.find_spec("accessible_output2")
+        if spec is not None and spec.submodule_search_locations:
+            folders += [os.path.join(p, "lib") for p in spec.submodule_search_locations]
+        dll_path = next((os.path.join(f, name) for f in folders
+                         if os.path.isfile(os.path.join(f, name))), None)
+        if dll_path is None:
+            raise RuntimeError("NVDA controller DLL not found")
+        self.dll = ctypes.WinDLL(dll_path)
+        self.dll.nvdaController_speakText.argtypes = [ctypes.c_wchar_p]
+        if self.dll.nvdaController_testIfRunning() != 0:
+            raise RuntimeError("NVDA isn't running")
+
+    def speak(self, text, interrupt=True):
+        if interrupt:
+            self.dll.nvdaController_cancelSpeech()
+        self.dll.nvdaController_speakText(text)
+
+
+class JawsOutput:
+    def __init__(self):
+        from accessible_output2.outputs.jaws import Jaws
+        self.jaws = Jaws()
+        if not self.jaws.is_active():
+            raise RuntimeError("JAWS isn't running")
+
+    def speak(self, text, interrupt=True):
+        self.jaws.speak(text, interrupt=interrupt)
+
+
+class NarratorOutput:
+    """Narrator has no speech API, so messages are sent as Windows UI Automation
+    notifications from the program's window, which Narrator reads out."""
+
+    def __init__(self, hwnd):
+        self.hwnd = hwnd
+        self.uia = ctypes.windll.UIAutomationCore
+        self.oleaut = ctypes.windll.oleaut32
+        self.uia.UiaHostProviderFromHwnd.argtypes = [wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)]
+        self.uia.UiaHostProviderFromHwnd.restype = ctypes.c_long
+        self.uia.UiaRaiseNotificationEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                                       ctypes.c_void_p, ctypes.c_void_p]
+        self.uia.UiaRaiseNotificationEvent.restype = ctypes.c_long
+        self.oleaut.SysAllocString.argtypes = [ctypes.c_wchar_p]
+        self.oleaut.SysAllocString.restype = ctypes.c_void_p
+        self.oleaut.SysFreeString.argtypes = [ctypes.c_void_p]
+
+    def speak(self, text, interrupt=True):
+        provider = ctypes.c_void_p()
+        if self.uia.UiaHostProviderFromHwnd(self.hwnd, ctypes.byref(provider)) != 0 or not provider:
+            return
+        message = self.oleaut.SysAllocString(text)
+        activity = self.oleaut.SysAllocString("AccessibleMediaPlayer")
+        try:
+            # 4 = "other" notification; 1 = important, replaces older messages, 2 = queue them
+            self.uia.UiaRaiseNotificationEvent(provider, 4, 1 if interrupt else 2, message, activity)
+        finally:
+            self.oleaut.SysFreeString(message)
+            self.oleaut.SysFreeString(activity)
+            vtable = ctypes.cast(ctypes.cast(provider, ctypes.POINTER(ctypes.c_void_p))[0],
+                                 ctypes.POINTER(ctypes.c_void_p))
+            ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])(provider)  # Release
+
+
+SCREEN_READERS = [  # checked in this order
+    ("NVDA", "nvda.exe", lambda: NVDAOutput()),
+    ("JAWS", "jfw.exe", lambda: JawsOutput()),
+    ("Narrator", "narrator.exe", lambda: NarratorOutput(_main_hwnd)),
+]
+
+
+def init_speech(hwnd=None):
+    """Connect to whichever screen reader is running right now. If it's the
+    same one as last time, the existing connection is kept."""
+    global _speaker, _speaker_name, _last_reader_check, _main_hwnd
+    if hwnd:
+        _main_hwnd = hwnd
+    _last_reader_check = time.monotonic()
+    running = running_process_names()
+    for name, exe, connect in SCREEN_READERS:
+        if exe not in running:
+            continue
+        if name == _speaker_name and _speaker is not None:
+            return name
+        try:
+            _speaker, _speaker_name = connect(), name
+            return name
+        except Exception:
+            continue
+    _speaker, _speaker_name = None, None
+    return None
 
 APP_TITLE = "Accessible Media Player"
 
@@ -199,7 +328,10 @@ DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 
 
 def announce(text):
-    """Have the screen reader speak a message, if speech is available."""
+    """Have the screen reader speak a message, if one is running."""
+    # Check again every 15 seconds, in case you start or switch screen readers.
+    if _main_hwnd and time.monotonic() - _last_reader_check > 15:
+        init_speech()
     if _speaker:
         try:
             _speaker.speak(text, interrupt=True)
@@ -852,11 +984,17 @@ class BookmarksDialog(wx.Dialog):
 
 
 # ---------- media library ----------
-AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".m4b", ".aac", ".wav", ".wma",
-              ".aif", ".aiff", ".ape", ".wv", ".mka"}
-VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".ts", ".mpg",
-              ".mpeg", ".flv", ".3gp"}
+AUDIO_EXTS = {".mp3", ".mp2", ".mpa", ".flac", ".ogg", ".oga", ".opus", ".spx", ".m4a", ".m4b",
+              ".m4r", ".aac", ".ac3", ".eac3", ".dts", ".wav", ".wave", ".wma", ".aif", ".aiff",
+              ".aifc", ".ape", ".wv", ".mka", ".mpc", ".tta", ".alac", ".dsf", ".dff", ".amr",
+              ".awb", ".au", ".snd", ".caf", ".ra", ".weba", ".3ga", ".mid", ".midi", ".mod",
+              ".xm", ".it", ".s3m"}
+VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".qt", ".wmv", ".asf", ".webm", ".ts",
+              ".mts", ".m2ts", ".m2t", ".mpg", ".mpeg", ".mpe", ".m1v", ".m2v", ".vob", ".flv",
+              ".f4v", ".3gp", ".3g2", ".ogv", ".divx", ".xvid", ".rm", ".rmvb", ".mxf", ".dv",
+              ".wtv", ".dvr-ms", ".y4m", ".h264", ".hevc"}
 LIBRARY_VIEWS = [  # label, key, label for the group list
+    ("All tracks", "all", None),
     ("Songs", "songs", None),
     ("Artists", "artists", "Artists"),
     ("Albums", "albums", "Albums"),
@@ -865,8 +1003,23 @@ LIBRARY_VIEWS = [  # label, key, label for the group list
     ("Videos", "videos", None),
     ("Playlists", "playlists", "Playlists"),
     ("Recently added", "recent", None),
+    ("Folders", "folders", "Folders"),
 ]
 SKIP_FOLDERS = {"$recycle.bin", "system volume information"}
+
+
+def fs_path(path):
+    """Windows needs a special prefix for paths longer than 260 characters."""
+    if os.name == "nt" and len(path) >= 240 and not path.startswith("\\\\?\\"):
+        full = os.path.abspath(path)
+        if full.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + full[2:]
+        return "\\\\?\\" + full
+    return path
+
+
+def folder_key(folder):
+    return os.path.normcase(os.path.abspath(folder)).rstrip("\\/") + os.sep
 
 
 def default_library_folders():
@@ -901,7 +1054,7 @@ def read_track_info(path):
             "album": "", "albumartist": "", "genre": "", "track": 0, "disc": 0, "year": "",
             "length": 0, "kind": "video" if ext in VIDEO_EXTS else "music"}
     try:
-        audio = mutagen.File(path, easy=True)
+        audio = mutagen.File(fs_path(path), easy=True)
     except Exception:
         audio = None
     if audio is not None:
@@ -951,7 +1104,7 @@ def save_library_cache(tracks, playlists):
 class TrackList(wx.ListCtrl):
     """A fast list of tracks with Title, Artist, Album and Length columns."""
 
-    COLUMNS = [("Title", 280), ("Artist", 190), ("Album", 190), ("Length", 70)]
+    COLUMNS = [("Title", 260), ("Artist", 170), ("Album", 170), ("Length", 70), ("Folder", 170)]
 
     def __init__(self, parent):
         super().__init__(parent, style=wx.LC_REPORT | wx.LC_VIRTUAL | wx.LC_SINGLE_SEL,
@@ -978,7 +1131,9 @@ class TrackList(wx.ListCtrl):
             return t["artist"] or t["albumartist"]
         if column == 2:
             return t["album"]
-        return fmt_time(t["length"] * 1000) if t["length"] else ""
+        if column == 3:
+            return fmt_time(t["length"] * 1000) if t["length"] else ""
+        return os.path.basename(os.path.dirname(t["path"]))
 
     def selected(self):
         n = self.GetFirstSelected()
@@ -1115,10 +1270,25 @@ class LibraryPanel(wx.Panel):
         self.update_status()
         wx.CallLater(1500, self.start_scan)  # look for new or changed files shortly after launch
 
+    def offline_folders(self):
+        return [f for f in self.frame.settings["library_folders"] if not os.path.isdir(f)]
+
+    def available_tracks(self):
+        """Every track, except ones on a drive that isn't connected right now."""
+        offline = [folder_key(f) for f in self.offline_folders()]
+        if not offline:
+            return list(self.tracks.values())
+        return [t for t in self.tracks.values()
+                if not any(os.path.normcase(t["path"]).startswith(k) for k in offline)]
+
     def update_status(self, prefix=""):
-        counts = collections.Counter(t["kind"] for t in self.tracks.values())
-        text = (f"{counts['music']} songs, {counts['audiobook']} audiobooks, "
-                f"{counts['video']} videos, {len(self.playlists)} playlists")
+        tracks = self.available_tracks()
+        counts = collections.Counter(t["kind"] for t in tracks)
+        text = (f"{len(tracks):,} files: {counts['music']:,} songs, {counts['audiobook']:,} audiobooks, "
+                f"{counts['video']:,} videos, {len(self.playlists):,} playlists")
+        offline = self.offline_folders()
+        if offline:
+            text += ". Not connected: " + ", ".join(offline)
         if not self.frame.settings["library_folders"]:
             text = "No library folders yet. Choose Library folders to add one."
         self.status.SetLabel(prefix + text)
@@ -1127,7 +1297,11 @@ class LibraryPanel(wx.Panel):
     def start_scan(self, announce_result=False):
         if not self or self.scanning:
             return
-        folders = [f for f in self.frame.settings["library_folders"] if os.path.isdir(f)]
+        all_folders = list(self.frame.settings["library_folders"])
+        folders = [f for f in all_folders if os.path.isdir(f)]
+        # Tracks on a drive that isn't plugged in are kept, so they don't all
+        # have to be read again when you reconnect it.
+        offline = [folder_key(f) for f in all_folders if not os.path.isdir(f)]
         self.scanning = True
         self.rescan_btn.Disable()
         self.status.SetLabel("Scanning library...")
@@ -1135,11 +1309,18 @@ class LibraryPanel(wx.Panel):
             announce("Scanning library")
         old = dict(self.tracks)
 
+        old_playlists = list(self.playlists)
+
         def work():
             new, playlists, count = {}, set(), 0
+            for path, info in old.items():
+                if any(os.path.normcase(path).startswith(k) for k in offline):
+                    new[path] = info
+            playlists.update(p for p in old_playlists
+                             if any(os.path.normcase(p).startswith(k) for k in offline))
             for folder in folders:
                 for root, dirs, files in os.walk(folder):
-                    dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in SKIP_FOLDERS]
+                    dirs[:] = [d for d in dirs if d.lower() not in SKIP_FOLDERS]
                     for name in files:
                         ext = os.path.splitext(name)[1].lower()
                         path = os.path.join(root, name)
@@ -1149,7 +1330,7 @@ class LibraryPanel(wx.Panel):
                         if ext not in AUDIO_EXTS and ext not in VIDEO_EXTS:
                             continue
                         try:
-                            st = os.stat(path)
+                            st = os.stat(fs_path(path))
                         except OSError:
                             continue
                         prev = old.get(path)
@@ -1216,13 +1397,24 @@ class LibraryPanel(wx.Panel):
             return
         key = self.view_key()
         query = self.search.GetValue().strip().lower()
-        everything = list(self.tracks.values())
+        everything = self.available_tracks()
         if query:
             everything = [t for t in everything if self.matches(t, query)]
         music = [t for t in everything if t["kind"] == "music"]
 
+        if key == "all":  # every file, duplicates included
+            return self.set_groups(None, sorted(everything, key=lambda t: (t["title"].lower(),
+                                                                          t["path"].lower())), keep_position)
         if key == "songs":
             return self.set_groups(None, sorted(music, key=lambda t: t["title"].lower()), keep_position)
+        if key == "folders":
+            by_folder = collections.defaultdict(list)
+            for t in everything:
+                by_folder[os.path.dirname(t["path"])].append(t)
+            groups = [(folder, sorted(tracks, key=lambda t: (t["disc"], t["track"],
+                                                             os.path.basename(t["path"]).lower())))
+                      for folder, tracks in sorted(by_folder.items(), key=lambda kv: kv[0].lower())]
+            return self.set_groups(groups, None, keep_position)
         if key == "audiobooks":
             books = [t for t in everything if t["kind"] == "audiobook"]
             return self.set_groups(None, sorted(books, key=lambda t: t["title"].lower()), keep_position)
@@ -1437,8 +1629,8 @@ class PlayerFrame(wx.Frame):
 
     def finish_startup(self):
         rebuild_vlc_cache_if_missing()
-        init_speech()
-        startup_step("Screen reader speech connected")
+        reader = init_speech(self.GetHandle())
+        startup_step(f"Screen reader speech connected ({reader or 'no screen reader found'})")
         self.speak("Ready. Press Control O to open files, or Control 2 for your library.")
         try:
             with open(os.path.join(settings_folder(), "startup-log.txt"), "w", encoding="utf-8") as f:

@@ -8,7 +8,7 @@ Get the installer or the portable zip from the Releases page.
 
 ## Features
 
-- Library browser like iTunes: browse by songs, artists, albums, genres, audiobooks, videos, playlists or recently added, with search
+- Library browser like iTunes: browse all tracks, songs, artists, albums, genres, audiobooks, videos, playlists, recently added or folders, with search
 - Plays nearly any audio or video format, plus internet streams in playlists
 - Playlist with M3U and M3U8 support: open, save, add, remove and reorder
 - File converter: MP3, WAV, FLAC, M4A (AAC), M4B audiobook, OGG Vorbis, Opus, MP4 and MKV video
@@ -18,7 +18,7 @@ Get the installer or the portable zip from the Releases page.
 - Adjustable short and long jump distances
 - Sleep timer: after a set time, or at the end of the chapter or track
 - View and edit tags (MP3, FLAC, OGG, Opus, M4A, M4B)
-- Spoken announcements through your screen reader
+- Spoken announcements through whichever screen reader is running: NVDA, JAWS or Narrator
 
 ## Keyboard shortcuts
 
@@ -52,7 +52,7 @@ Jump distances can be changed from the Playback menu (Jump distances). Speed and
 
 ## Library
 
-Press Ctrl+2 to open the library. Choose how to browse in "Browse by", type in "Search library" to filter, then use the lists: Enter on an artist, album, genre or playlist plays all of it, and Enter on a track plays from that track. The context menu (Applications key or Shift+F10) on a track also offers Add to playlist and Open file location. The library starts with your Music and Videos folders; use "Library folders" to add or remove folders. New and changed files are picked up automatically each time the program starts.
+Press Ctrl+2 to open the library. Choose how to browse in "Browse by", type in "Search library" to filter, then use the lists: Enter on an artist, album, genre or playlist plays all of it, and Enter on a track plays from that track. The context menu (Applications key or Shift+F10) on a track also offers Add to playlist and Open file location. "All tracks" lists every media file in your library folders, duplicates included, and "Folders" lets you browse folder by folder. The library starts with your Music and Videos folders; use "Library folders" to add others, such as an external drive. If a drive isn't connected, its tracks are hidden and come back as soon as it's plugged in again, without being read from scratch. New and changed files are picked up automatically each time the program starts.
 
 ## Building
 
