@@ -88,20 +88,51 @@ if not getattr(sys, "frozen", False):  # the built .exe already has everything
     _ensure_packages()
 
 
-def _use_bundled_vlc():
-    """Point python-vlc at a private copy of VLC (a 'vlc' folder next to the
-    program) so users don't need VLC installed. Falls back to an installed VLC."""
+def bundled_vlc_dir():
+    """The program's own copy of VLC (a 'vlc' folder next to it), if there is one."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     vlc_dir = os.path.join(base, "vlc")
-    lib = os.path.join(vlc_dir, "libvlc.dll")
-    if not os.path.isfile(lib):
+    return vlc_dir if os.path.isfile(os.path.join(vlc_dir, "libvlc.dll")) else None
+
+
+def _use_bundled_vlc():
+    """Point python-vlc at the bundled copy of VLC so users don't need VLC
+    installed. Falls back to an installed VLC when running from source."""
+    vlc_dir = bundled_vlc_dir()
+    if not vlc_dir:
+        startup_step("Using an installed copy of VLC")
         return
     if hasattr(os, "add_dll_directory"):
         os.add_dll_directory(vlc_dir)
     os.environ["PATH"] = vlc_dir + os.pathsep + os.environ.get("PATH", "")
-    os.environ["PYTHON_VLC_LIB_PATH"] = lib
+    os.environ["PYTHON_VLC_LIB_PATH"] = os.path.join(vlc_dir, "libvlc.dll")
     os.environ["PYTHON_VLC_MODULE_PATH"] = vlc_dir
-    os.environ["VLC_PLUGIN_PATH"] = os.path.join(vlc_dir, "plugins")
+    # VLC finds its plugins next to libvlccore.dll on its own. (Setting
+    # VLC_PLUGIN_PATH as well made it scan the same plugins a second time.)
+    os.environ.pop("VLC_PLUGIN_PATH", None)
+    cache = os.path.join(vlc_dir, "plugins", "plugins.dat")
+    startup_step("VLC plugin cache " + ("found" if os.path.isfile(cache) else "MISSING"))
+
+
+def rebuild_vlc_cache_if_missing():
+    """If VLC's plugin cache is missing (for example in the portable version),
+    rebuild it in the background so the next launch is fast."""
+    vlc_dir = bundled_vlc_dir()
+    if not vlc_dir:
+        return
+    plugins = os.path.join(vlc_dir, "plugins")
+    generator = os.path.join(vlc_dir, "vlc-cache-gen.exe")
+    if os.path.isfile(os.path.join(plugins, "plugins.dat")) or not os.path.isfile(generator):
+        return
+
+    def work():
+        try:
+            subprocess.run([generator, plugins], timeout=600,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            pass
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 _use_bundled_vlc()
@@ -1405,6 +1436,7 @@ class PlayerFrame(wx.Frame):
         wx.CallLater(50, self.finish_startup)
 
     def finish_startup(self):
+        rebuild_vlc_cache_if_missing()
         init_speech()
         startup_step("Screen reader speech connected")
         self.speak("Ready. Press Control O to open files, or Control 2 for your library.")
