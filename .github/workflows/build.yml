@@ -1,8 +1,9 @@
 # Save this file in your repo as: .github/workflows/build.yml
 #
 # Runs on every push to main, and when you push a tag like v1.0.0
-# (tags also make a GitHub Release),
-# or manually from the Actions tab ("Run workflow").
+# (tags also make a GitHub Release).
+# To publish a release from the Actions tab: choose "Build installer",
+# then "Run workflow", and type a version number such as 1.0.1.
 
 name: Build installer
 
@@ -11,6 +12,11 @@ on:
     branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish as a public release, for example 1.0.1 (leave empty for a test build)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -100,9 +106,14 @@ jobs:
       - name: Work out version number
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq "tag") { $ver = $env:GITHUB_REF_NAME.TrimStart("v") }
+          $release = "false"
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $ver = $env:GITHUB_REF_NAME.TrimStart("v"); $release = "true" }
+          elseif ("${{ github.event.inputs.version }}".Trim() -ne "") {
+            $ver = "${{ github.event.inputs.version }}".Trim().TrimStart("v"); $release = "true"
+          }
           else { $ver = "0.0.0-dev" }
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "IS_RELEASE=$release" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
@@ -153,7 +164,7 @@ jobs:
       # Everyday builds from main are kept for 1 day only, so they don't fill up
       # GitHub storage. Tagged builds go straight to a public Release instead.
       - name: Upload build files
-        if: github.ref_type != 'tag'
+        if: env.IS_RELEASE != 'true'
         uses: actions/upload-artifact@v4
         with:
           retention-days: 1
@@ -163,9 +174,13 @@ jobs:
             *.zip
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: env.IS_RELEASE == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.APP_VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: Accessible Media Player ${{ env.APP_VERSION }}
+          generate_release_notes: true
           files: |
             installer/*.exe
             *.zip
