@@ -11,6 +11,7 @@ Get the installer or the portable zip from the Releases page.
 - Library browser like iTunes: browse all tracks, songs, artists, albums, genres, audiobooks, videos, playlists, recently added or folders, with search
 - Plays nearly any audio or video format, plus internet streams in playlists
 - Playlist with M3U and M3U8 support: open, save, add, remove and reorder
+- Background progress window (Ctrl+J) for conversions and library scans, with NVDA-style progress beeps when NVDA is running
 - File converter: MP3, WAV, FLAC, M4A (AAC), M4B audiobook, OGG Vorbis, Opus, MP4 and MKV video
 - M4B audiobooks, with named bookmarks saved separately for each audiobook
 - Chapter navigation with spoken chapter titles (M4B, MP4, MKV and other files with chapters)
@@ -29,7 +30,9 @@ When the program opens, focus starts on the Play/Pause button. The playlist is l
 - Ctrl+Shift+O: add files to the playlist
 - Ctrl+L: open an M3U playlist
 - Ctrl+S: save the playlist as M3U
-- Ctrl+Shift+C: convert a file
+- Ctrl+Shift+C: convert a file (it runs in the background)
+- Ctrl+J: progress window for conversions and library scans
+- Ctrl+Shift+J: speak the progress of running tasks
 - Ctrl+I: view and edit tags and file info
 - Ctrl+P: play or pause
 - Ctrl+Shift+P: stop
@@ -49,6 +52,10 @@ When the program opens, focus starts on the Play/Pause button. The playlist is l
 - In the playlist: Enter plays the selected item, Delete removes it, and Alt+Up or Alt+Down moves it
 
 Jump distances can be changed from the Playback menu (Jump distances). Speed and jump settings are remembered between sessions.
+
+## Progress window
+
+Conversions and library scans run in the background, so you can keep using the player. Press Ctrl+J to open the progress window. Each task has a status line you can Tab to, plus Cancel, and for finished conversions Play and Open file location. Escape hides the window without stopping anything. Conversions wait their turn in a queue. While NVDA is running, the player plays NVDA-style progress beeps (turn them off under View, Progress beeps). With JAWS or Narrator, conversions announce every 25 percent instead.
 
 ## Library
 

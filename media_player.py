@@ -32,6 +32,8 @@ Keyboard shortcuts (also listed in the menus):
     Ctrl+0              Normal speed
     Ctrl+Shift+T        Sleep timer
     Ctrl+1 / Ctrl+2     Show the player / show the library
+    Ctrl+J              Progress window (conversions and library scans)
+    Ctrl+Shift+J        Speak the progress of running tasks
     Ctrl+Up/Down        Volume up / down
     Ctrl+T              Announce elapsed and total time
     Ctrl+B              Add a bookmark (M4B audiobooks)
@@ -42,16 +44,26 @@ Keyboard shortcuts (also listed in the menus):
 """
 import collections
 import importlib.util
+import io
 import json
+import math
 import os
+import queue
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import wave
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 _STARTUP_START = time.perf_counter()
 _startup_steps = []
@@ -339,6 +351,71 @@ def announce(text):
             pass
 
 
+def nvda_active():
+    """True when NVDA is the screen reader running right now."""
+    if _main_hwnd and time.monotonic() - _last_reader_check > 15:
+        init_speech()
+    return _speaker_name == "NVDA"
+
+
+class ProgressBeeper:
+    """NVDA-style progress beeps: the pitch rises as the percentage goes up,
+    using NVDA's own formula (110 Hz times 2 to the power of percent/25, 40 ms)."""
+
+    def __init__(self):
+        self.cache = {}
+        self.queue = queue.Queue(maxsize=1)
+        self.last_time = 0.0
+        if winsound is not None:
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def tone(self, percent):
+        percent = max(0, min(100, int(percent)))
+        if percent not in self.cache:
+            rate, ms = 44100, 40
+            count = rate * ms // 1000
+            ramp = int(rate * 0.004)  # short fade in and out, so it doesn't click
+            freq = 110 * 2 ** (percent / 25)
+            samples = bytearray()
+            for i in range(count):
+                fade = min(1.0, i / ramp, (count - 1 - i) / ramp)
+                value = int(32767 * 0.3 * fade * math.sin(2 * math.pi * freq * i / rate))
+                samples += struct.pack("<h", value)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(bytes(samples))
+            self.cache[percent] = buf.getvalue()
+        return self.cache[percent]
+
+    def beep(self, percent):
+        if winsound is None:
+            return
+        now = time.monotonic()
+        if now - self.last_time < 0.15:
+            return
+        self.last_time = now
+        data = self.tone(percent)
+        try:
+            self.queue.get_nowait()  # only the newest beep matters
+        except queue.Empty:
+            pass
+        try:
+            self.queue.put_nowait(data)
+        except queue.Full:
+            pass
+
+    def run(self):
+        while True:
+            data = self.queue.get()
+            try:
+                winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+            except Exception:
+                pass
+
+
 def fmt_time(ms):
     if ms is None or ms < 0:
         return "0:00"
@@ -443,7 +520,8 @@ def save_bookmarks(data):
     os.replace(path + ".tmp", path)
 
 
-SETTINGS_DEFAULTS = {"jump_short": 5, "jump_long": 30, "speed": 1.0, "announce_chapters": True}
+SETTINGS_DEFAULTS = {"jump_short": 5, "jump_long": 30, "speed": 1.0, "announce_chapters": True,
+                     "progress_beeps": True}
 JUMP_CHOICES = [5, 10, 15, 20, 30, 45, 60, 90, 120, 300]
 SPEED_CHOICES = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
 SLEEP_CHOICES = [  # label, minutes, or a special kind
@@ -628,20 +706,17 @@ class TagDialog(wx.Dialog):
 
 
 class ConvertDialog(wx.Dialog):
-    """Converts a file with FFmpeg. Every label is created right before its
-    control so screen readers read them together."""
+    """Chooses what to convert. The conversion itself runs in the background
+    and shows up in the progress window (Ctrl+J). Every label is created right
+    before its control so screen readers read them together."""
 
-    def __init__(self, parent, ffmpeg, source=""):
+    def __init__(self, parent, ffmpeg, source="", busy_paths=()):
         super().__init__(parent, title="Convert file",
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.ffmpeg = ffmpeg
-        self.proc = None
-        self.running = False
-        self.cancelled = False
+        self.busy_paths = {os.path.normcase(os.path.abspath(p)) for p in busy_paths}
         self.output_edited = False
-        self.last_announced = 0
-        self.result_path = None
-        self.play_result = False
+        self.spec = None
 
         grid = wx.FlexGridSizer(cols=3, vgap=8, hgap=8)
         grid.AddGrowableCol(1)
@@ -670,22 +745,18 @@ class ConvertDialog(wx.Dialog):
         self.output_btn = wx.Button(self, label="C&hoose where to save...")
         grid.Add(self.output_btn)
 
-        grid.Add(wx.StaticText(self, label="Progress:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self.gauge = wx.Gauge(self, range=100, name="Conversion progress")
-        grid.Add(self.gauge, 1, wx.EXPAND)
-        grid.AddSpacer(0)
-
-        self.status = wx.StaticText(self, label="Choose a format, then press Convert.")
+        note = wx.StaticText(self, label="The conversion runs in the background, so you can keep "
+                                         "using the player. Press Control J to see its progress.")
         self.convert_btn = wx.Button(self, label="&Convert")
-        self.close_btn = wx.Button(self, wx.ID_CANCEL, "Close")
+        close_btn = wx.Button(self, wx.ID_CANCEL, "Close")
         self.convert_btn.SetDefault()
 
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.Add(self.convert_btn, 0, wx.RIGHT, 8)
-        buttons.Add(self.close_btn)
+        buttons.Add(close_btn)
         root = wx.BoxSizer(wx.VERTICAL)
         root.Add(grid, 0, wx.EXPAND | wx.ALL, 10)
-        root.Add(self.status, 0, wx.LEFT | wx.RIGHT, 10)
+        root.Add(note, 0, wx.LEFT | wx.RIGHT, 10)
         root.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
         self.SetSizerAndFit(root)
 
@@ -695,8 +766,6 @@ class ConvertDialog(wx.Dialog):
         self.source_btn.Bind(wx.EVT_BUTTON, self.on_browse_source)
         self.output_btn.Bind(wx.EVT_BUTTON, self.on_browse_output)
         self.convert_btn.Bind(wx.EVT_BUTTON, self.on_convert)
-        self.Bind(wx.EVT_BUTTON, self.on_close, id=wx.ID_CANCEL)
-        self.Bind(wx.EVT_CLOSE, self.on_close)
 
         self.update_output()
         (self.fmt if source else self.source).SetFocus()
@@ -753,23 +822,7 @@ class ConvertDialog(wx.Dialog):
                 self.output.ChangeValue(path)
                 self.output_edited = True
 
-    # ----- converting -----
-    def set_running(self, running):
-        self.running = running
-        for ctrl in (self.source, self.source_btn, self.fmt, self.output, self.output_btn,
-                     self.convert_btn):
-            ctrl.Enable(not running)
-        self.quality.Enable(not running and self.current_format()[3])
-        self.close_btn.SetLabel("Cancel conversion" if running else "Close")
-
-    def say(self, text):
-        self.status.SetLabel(text)
-        self.Layout()
-        announce(text)
-
     def on_convert(self, evt):
-        if self.running:
-            return
         src = self.source.GetValue().strip()
         dst = self.output.GetValue().strip()
         if not src or (not is_url(src) and not os.path.isfile(src)):
@@ -779,9 +832,14 @@ class ConvertDialog(wx.Dialog):
             wx.MessageBox("Choose where to save the converted file.", "Convert file",
                           wx.ICON_WARNING, self)
             return self.output.SetFocus()
-        if not is_url(src) and os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        dst_key = os.path.normcase(os.path.abspath(dst))
+        if not is_url(src) and os.path.normcase(os.path.abspath(src)) == dst_key:
             wx.MessageBox("The converted file needs a different name from the source file.",
                           "Convert file", wx.ICON_WARNING, self)
+            return self.output.SetFocus()
+        if dst_key in self.busy_paths:
+            wx.MessageBox("Another conversion is already saving to that file. Choose a different "
+                          "name.", "Convert file", wx.ICON_WARNING, self)
             return self.output.SetFocus()
         if os.path.exists(dst) and wx.MessageBox(
                 f"{os.path.basename(dst)} already exists. Replace it?", "Convert file",
@@ -793,29 +851,243 @@ class ConvertDialog(wx.Dialog):
         if uses_bitrate:
             cmd += ["-b:a", BITRATES[self.quality.GetSelection()][1]]
         cmd += ["-map_metadata", "0", "-progress", "pipe:1", "-nostats", dst]
+        self.spec = {"cmd": cmd, "src": src, "dst": dst, "label": label}
+        self.EndModal(wx.ID_OK)
 
-        self.cancelled = False
-        self.last_announced = 0
-        self.gauge.SetValue(0)
-        self.set_running(True)
-        self.close_btn.SetFocus()
-        self.say(f"Converting to {label}. Press Escape to cancel.")
-        threading.Thread(target=self.worker, args=(cmd, dst), daemon=True).start()
 
-    def worker(self, cmd, dst):
+# ---------- background tasks and the progress window ----------
+def eta_text(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return "less than a minute left"
+    minutes = (seconds + 30) // 60
+    if minutes < 60:
+        return f"about {minutes} minute{'s' if minutes != 1 else ''} left"
+    hours, minutes = divmod(minutes, 60)
+    text = f"about {hours} hour{'s' if hours != 1 else ''}"
+    if minutes:
+        text += f" {minutes} minute{'s' if minutes != 1 else ''}"
+    return text + " left"
+
+
+class Job:
+    """One background task, such as a conversion or a library scan."""
+
+    def __init__(self, title, kind, quiet_seconds=0):
+        self.title = title
+        self.kind = kind  # "convert" or "scan"
+        self.state = "waiting"  # waiting, running, done, failed or cancelled
+        self.percent = None  # None while there's no percentage yet
+        self.status = "Waiting to start"
+        self.detail = ""  # longer text, such as FFmpeg's error message
+        self.result_path = None
+        self.cancel_event = threading.Event()
+        self.on_cancel = None  # called on the main thread when Cancel is pressed
+        self.started = time.monotonic()
+        # Short automatic tasks (like the library check at start-up) don't beep
+        # unless they take longer than this.
+        self.quiet_until = self.started + quiet_seconds
+        self.announce_milestones = False
+        self.spoken_milestone = 0
+        self.row = None
+
+    @property
+    def active(self):
+        return self.state in ("waiting", "running")
+
+    def display(self):
+        if self.state == "running" and self.percent is not None:
+            return f"{self.percent} percent. {self.status}"
+        return self.status
+
+
+class JobManager:
+    """Keeps track of background tasks and shows them in the progress window."""
+
+    def __init__(self, frame):
+        self.frame = frame
+        self.jobs = []
+        self.window = None
+        self.beeper = ProgressBeeper()
+        self.convert_queue = []  # conversions run one at a time, in order
+        self.converting = None
+
+    # ----- the list of tasks -----
+    def add(self, job):
+        self.jobs.append(job)
+        if self.window:
+            self.window.add_row(job)
+
+    def remove(self, job):
+        if job.active or job not in self.jobs:
+            return
+        self.jobs.remove(job)
+        try:
+            if self.window:
+                self.window.remove_row(job)
+        except RuntimeError:  # the window is closing
+            pass
+
+    def clear_finished(self):
+        for job in [j for j in self.jobs if not j.active]:
+            self.remove(job)
+
+    def refresh(self, job):
+        try:
+            if job.row:
+                job.row.refresh()
+        except RuntimeError:  # the window is closing
+            job.row = None
+
+    def set_running(self, job, status):
+        job.state = "running"
+        job.status = status
+        job.started = time.monotonic()
+        self.refresh(job)
+
+    def update(self, job, percent=None, status=None):
+        """Called on the main thread with new progress for a task."""
+        if job not in self.jobs or not job.active:
+            return
+        if status is not None:
+            job.status = status
+        if percent is not None:
+            percent = max(0, min(100, int(percent)))
+            if percent != job.percent:
+                job.percent = percent
+                self.progress_feedback(job)
+        self.refresh(job)
+
+    def finish(self, job, state, status, detail=""):
+        job.state = state
+        job.status = status
+        job.detail = detail
+        if state == "done":
+            job.percent = 100
+        self.refresh(job)
+        if job.kind == "scan" and state != "failed":
+            wx.CallLater(10000, self.remove, job)  # tidy away finished scans
+
+    def cancel(self, job):
+        if not job.active:
+            return
+        job.cancel_event.set()
+        if job in self.convert_queue:  # hadn't started yet
+            self.convert_queue.remove(job)
+            self.finish(job, "cancelled", "Cancelled before it started.")
+            self.update_queue_positions()
+            return
+        job.status = "Cancelling..."
+        self.refresh(job)
+        if job.on_cancel:
+            job.on_cancel()
+
+    def cancel_all(self):
+        for job in list(self.jobs):
+            if job.active:
+                job.cancel_event.set()
+                if job.on_cancel:
+                    try:
+                        job.on_cancel()
+                    except Exception:
+                        pass
+
+    def active_destinations(self):
+        return [j.spec["dst"] for j in self.jobs if j.kind == "convert" and j.active]
+
+    # ----- beeps and spoken progress -----
+    def beep_job(self):
+        """Beeps follow one task at a time: the oldest running one with a percentage."""
+        for job in self.jobs:
+            if job.state == "running" and job.percent is not None:
+                return job
+        return None
+
+    def progress_feedback(self, job):
+        if job is not self.beep_job():
+            return
+        if nvda_active():
+            if not self.frame.settings.get("progress_beeps", True):
+                return
+            if time.monotonic() < job.quiet_until:
+                return
+            # While the progress window is in front, NVDA beeps for its progress
+            # bars by itself, so the player stays quiet to avoid double beeps.
+            if self.window and self.window.IsShown() and self.window.IsActive():
+                return
+            self.beeper.beep(job.percent)
+        elif job.announce_milestones:
+            # JAWS, Narrator or no screen reader: speak every quarter instead.
+            milestone = job.percent - job.percent % 25
+            if 0 < milestone < 100 and milestone > job.spoken_milestone:
+                job.spoken_milestone = milestone
+                announce(f"{job.title}: {milestone} percent")
+
+    def summary(self):
+        active = [j for j in self.jobs if j.active]
+        if not active:
+            return "No tasks running"
+        return ". ".join(f"{j.title}: {j.display()}" for j in active)
+
+    # ----- the window -----
+    def show_window(self):
+        if not self.window:
+            self.window = ProgressWindow(self.frame, self)
+        self.window.show_and_focus()
+
+    # ----- conversions -----
+    def start_conversion(self, spec):
+        job = Job(f"Convert {os.path.basename(spec['src'])} to {spec['label']}", "convert")
+        job.spec = spec
+        job.announce_milestones = True
+        job.on_cancel = lambda: self.stop_process(job)
+        self.add(job)
+        self.convert_queue.append(job)
+        self.update_queue_positions()
+        self.next_conversion()
+        return job
+
+    def update_queue_positions(self):
+        for n, job in enumerate(self.convert_queue):
+            ahead = n + (1 if self.converting else 0)
+            job.status = (f"Waiting: {ahead} conversion{'s' if ahead != 1 else ''} ahead of it"
+                          if ahead else "Waiting to start")
+            self.refresh(job)
+
+    def next_conversion(self):
+        if self.converting or not self.convert_queue:
+            return
+        job = self.convert_queue.pop(0)
+        self.converting = job
+        self.set_running(job, "Starting")
+        self.update_queue_positions()
+        threading.Thread(target=self.convert_worker, args=(job,), daemon=True).start()
+
+    @staticmethod
+    def stop_process(job):
+        proc = getattr(job, "proc", None)
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def convert_worker(self, job):
         duration = [None]
         tail = collections.deque(maxlen=20)
         try:
-            self.proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-                text=True, encoding="utf-8", errors="replace",
+            job.proc = subprocess.Popen(
+                job.spec["cmd"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
-            wx.CallAfter(self.finished, False, str(e), dst)
+            wx.CallAfter(self.conversion_done, job, -1, [str(e)])
             return
+        if job.cancel_event.is_set():
+            self.stop_process(job)
 
         def read_errors():
-            for line in self.proc.stderr:
+            for line in job.proc.stderr:
                 tail.append(line.rstrip())
                 if duration[0] is None:
                     m = DURATION_RE.search(line)
@@ -825,80 +1097,237 @@ class ConvertDialog(wx.Dialog):
 
         reader = threading.Thread(target=read_errors, daemon=True)
         reader.start()
-        for line in self.proc.stdout:
+        last_report = 0.0
+        for line in job.proc.stdout:
             key, _, value = line.strip().partition("=")
-            if key in ("out_time_us", "out_time_ms") and duration[0]:
-                try:
-                    seconds = int(value) / 1_000_000
-                except ValueError:
-                    continue
-                wx.CallAfter(self.on_progress, max(0, min(99, int(seconds * 100 / duration[0]))))
-        code = self.proc.wait()
+            if key not in ("out_time_us", "out_time_ms"):
+                continue
+            try:
+                done_seconds = int(value) / 1_000_000
+            except ValueError:
+                continue
+            now = time.monotonic()
+            if now - last_report < 0.25:
+                continue
+            last_report = now
+            if duration[0]:
+                percent = max(0, min(99, int(done_seconds * 100 / duration[0])))
+                elapsed = now - job.started
+                status = (eta_text(elapsed * (100 - percent) / percent)
+                          if percent >= 2 else "Working out how long it will take")
+                wx.CallAfter(self.update, job, percent, status)
+            else:
+                wx.CallAfter(self.update, job, None,
+                             f"Converting: {fmt_time(done_seconds * 1000)} done")
+        code = job.proc.wait()
         reader.join(timeout=2)
-        if self.cancelled:
-            wx.CallAfter(self.finished, None, "", dst)
-        elif code == 0:
-            wx.CallAfter(self.finished, True, "", dst)
-        else:
-            wx.CallAfter(self.finished, False, "\n".join(list(tail)[-6:]), dst)
+        wx.CallAfter(self.conversion_done, job, code, list(tail))
 
-    def on_progress(self, percent):
-        if not self.running:
-            return
-        self.gauge.SetValue(percent)
-        self.status.SetLabel(f"Converting: {percent} percent")
-        if percent >= self.last_announced + 25:  # speak at 25, 50 and 75 percent
-            self.last_announced = percent - percent % 25
-            announce(f"{self.last_announced} percent")
-
-    def remove_partial(self, path):
+    @staticmethod
+    def remove_partial(path):
         try:
             if os.path.exists(path):
                 os.remove(path)
         except OSError:
             pass
 
-    def finished(self, ok, error, dst):
-        self.proc = None
-        self.set_running(False)
-        if ok is None:
+    def conversion_done(self, job, code, tail):
+        dst = job.spec["dst"]
+        name = os.path.basename(dst)
+        if job.cancel_event.is_set():
             self.remove_partial(dst)
-            self.gauge.SetValue(0)
-            self.say("Conversion cancelled.")
-            self.convert_btn.SetFocus()
-        elif ok:
-            self.gauge.SetValue(100)
-            self.result_path = dst
-            self.say(f"Conversion finished. Saved as {os.path.basename(dst)}.")
-            if wx.MessageBox(f"Conversion finished.\n\nSaved as:\n{dst}\n\n"
-                             "Add it to the playlist and play it now?", "Conversion finished",
-                             wx.YES_NO | wx.ICON_INFORMATION, self) == wx.YES:
-                self.play_result = True
-                self.EndModal(wx.ID_OK)
-            else:
-                self.convert_btn.SetFocus()
+            self.finish(job, "cancelled", "Cancelled. The unfinished file was removed.")
+            announce(f"Conversion cancelled: {name}")
+        elif code == 0:
+            job.result_path = dst
+            self.finish(job, "done", f"Finished. Saved as {dst}")
+            announce(f"Conversion finished: {name}")
         else:
             self.remove_partial(dst)
-            self.gauge.SetValue(0)
-            self.say("Conversion failed.")
-            wx.MessageBox(f"The conversion failed.\n\nDetails from FFmpeg:\n{error}",
-                          "Conversion failed", wx.ICON_ERROR, self)
-            self.convert_btn.SetFocus()
+            lines = [line for line in tail if line.strip()]
+            reason = lines[-1] if lines else "FFmpeg stopped with an error"
+            self.finish(job, "failed", f"Failed: {reason}", "\n".join(lines[-8:]))
+            announce(f"Conversion failed: {name}")
+        if self.converting is job:
+            self.converting = None
+        self.next_conversion()
+
+
+class JobRow(wx.Panel):
+    """One task in the progress window. Tab moves through its status text and buttons."""
+
+    def __init__(self, parent, manager, job):
+        super().__init__(parent)
+        self.manager, self.job = manager, job
+        box = wx.StaticBoxSizer(wx.VERTICAL, self, job.title)  # read as a group name
+        owner = box.GetStaticBox()
+        status_lbl = wx.StaticText(owner, label="Status:")
+        self.text = wx.TextCtrl(owner, style=wx.TE_READONLY, name="Status")
+        progress_lbl = wx.StaticText(owner, label="Progress:")
+        self.gauge = wx.Gauge(owner, range=100, name="Progress")
+        self.cancel_btn = wx.Button(owner, label="Cancel")
+        self.play_btn = wx.Button(owner, label="Play")
+        self.folder_btn = wx.Button(owner, label="Open file location")
+        self.details_btn = wx.Button(owner, label="Details")
+        self.remove_btn = wx.Button(owner, label="Remove from list")
+
+        line = wx.BoxSizer(wx.HORIZONTAL)
+        line.Add(status_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        line.Add(self.text, 1)
+        gauge_line = wx.BoxSizer(wx.HORIZONTAL)
+        gauge_line.Add(progress_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        gauge_line.Add(self.gauge, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.buttons = wx.BoxSizer(wx.HORIZONTAL)
+        for b in (self.cancel_btn, self.play_btn, self.folder_btn, self.details_btn, self.remove_btn):
+            self.buttons.Add(b, 0, wx.RIGHT, 6)
+        box.Add(line, 0, wx.EXPAND | wx.ALL, 4)
+        box.Add(gauge_line, 0, wx.EXPAND | wx.ALL, 4)
+        box.Add(self.buttons, 0, wx.ALL, 4)
+        self.SetSizer(box)
+
+        self.cancel_btn.Bind(wx.EVT_BUTTON, lambda e: manager.cancel(job))
+        self.play_btn.Bind(wx.EVT_BUTTON, lambda e: manager.frame.play_converted(job.result_path))
+        self.folder_btn.Bind(wx.EVT_BUTTON, lambda e: subprocess.Popen(
+            f'explorer /select,"{job.result_path}"'))
+        self.details_btn.Bind(wx.EVT_BUTTON, self.on_details)
+        self.remove_btn.Bind(wx.EVT_BUTTON, lambda e: manager.remove(job))
+        self.last_state = None
+        self.refresh()
+
+    def refresh(self):
+        job = self.job
+        text = job.display()
+        if self.text.GetValue() != text:
+            self.text.ChangeValue(text)
+        if job.percent is not None and self.gauge.GetValue() != job.percent:
+            self.gauge.SetValue(job.percent)
+        elif job.percent is None and job.state == "running":
+            self.gauge.Pulse()
+        if job.state != self.last_state:
+            self.last_state = job.state
+            self.update_buttons()
+
+    def update_buttons(self):
+        job = self.job
+        focus = wx.Window.FindFocus()
+        wanted = {
+            self.cancel_btn: job.active,
+            self.play_btn: job.state == "done" and bool(job.result_path),
+            self.folder_btn: job.state == "done" and bool(job.result_path),
+            self.details_btn: job.state == "failed" and bool(job.detail),
+            self.remove_btn: not job.active,
+        }
+        for button, show in wanted.items():
+            button.Show(show)
+        self.Layout()
+        if focus in wanted and not wanted[focus]:
+            self.text.SetFocus()  # the focused button went away
+        self.GetParent().FitInside()
+
+    def pulse(self):
+        if self.job.state == "running" and self.job.percent is None:
+            self.gauge.Pulse()
+
+    def on_details(self, evt):
+        wx.MessageBox(f"{self.job.title}\n\n{self.job.status}\n\nDetails from FFmpeg:\n{self.job.detail}",
+                      "Task details", wx.ICON_INFORMATION, self)
+
+
+class ProgressWindow(wx.Frame):
+    """A separate window listing background tasks. It doesn't block the player:
+    switch back with Alt+Tab, or press Escape to hide it. Tasks keep running."""
+
+    def __init__(self, frame, manager):
+        super().__init__(frame, title=f"Progress - {APP_TITLE}", size=(680, 440))
+        self.frame, self.manager = frame, manager
+        panel = wx.Panel(self)
+        self.scroll = wx.ScrolledWindow(panel, style=wx.VSCROLL | wx.TAB_TRAVERSAL)
+        self.scroll.SetScrollRate(0, 20)
+        self.rows = wx.BoxSizer(wx.VERTICAL)
+        self.empty = wx.StaticText(self.scroll, label="No tasks right now.")
+        self.rows.Add(self.empty, 0, wx.ALL, 10)
+        self.scroll.SetSizer(self.rows)
+        clear_btn = wx.Button(panel, label="Clear &finished")
+        close_btn = wx.Button(panel, label="&Close")
+        self.close_btn = close_btn
+        bottom = wx.BoxSizer(wx.HORIZONTAL)
+        bottom.Add(clear_btn, 0, wx.RIGHT, 8)
+        bottom.Add(close_btn)
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(self.scroll, 1, wx.EXPAND | wx.ALL, 6)
+        root.Add(bottom, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        panel.SetSizer(root)
+
+        clear_btn.Bind(wx.EVT_BUTTON, lambda e: self.on_clear())
+        close_btn.Bind(wx.EVT_BUTTON, lambda e: self.hide())
+        self.Bind(wx.EVT_CLOSE, self.on_close)
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_key)
+        self.timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.pulse(), self.timer)
+        self.timer.Start(200)
+        for job in manager.jobs:
+            self.add_row(job)
+
+    def add_row(self, job):
+        row = JobRow(self.scroll, self.manager, job)
+        job.row = row
+        self.rows.Add(row, 0, wx.EXPAND | wx.ALL, 6)
+        self.empty.Hide()
+        self.relayout()
+
+    def remove_row(self, job):
+        row, job.row = job.row, None
+        if not row:
+            return
+        focus = wx.Window.FindFocus()
+        had_focus = focus is not None and (focus is row or row.IsDescendant(focus))
+        rows = [j.row for j in self.manager.jobs if j.row]
+        row.Destroy()
+        self.empty.Show(not rows)
+        self.relayout()
+        if had_focus and self.IsActive():
+            (rows[0].text if rows else self.close_btn).SetFocus()
+
+    def relayout(self):
+        self.scroll.Layout()
+        self.scroll.FitInside()
+
+    def pulse(self):
+        for job in self.manager.jobs:
+            if job.row:
+                job.row.pulse()
+
+    def on_clear(self):
+        self.manager.clear_finished()
+        announce("Finished tasks cleared")
+
+    def show_and_focus(self):
+        self.Show()
+        self.Raise()
+        rows = [j.row for j in self.manager.jobs if j.row]
+        active = [j.row for j in self.manager.jobs if j.row and j.active]
+        target = (active or rows)
+        (target[0].text if target else self.close_btn).SetFocus()
+        if not rows:
+            announce("Progress window. No tasks right now.")
+
+    def hide(self):
+        self.Hide()
+        self.frame.Raise()
+
+    def on_key(self, evt):
+        if evt.GetKeyCode() == wx.WXK_ESCAPE:
+            self.hide()
+        else:
+            evt.Skip()
 
     def on_close(self, evt):
-        if self.running:
-            if wx.MessageBox("Cancel the conversion in progress?", "Convert file",
-                             wx.YES_NO | wx.ICON_QUESTION, self) == wx.YES and self.proc:
-                self.cancelled = True
-                try:
-                    self.proc.terminate()
-                except Exception:
-                    pass
-            return  # the dialog stays open until the cancel completes
-        if self.IsModal():
-            self.EndModal(wx.ID_CANCEL)
+        if evt.CanVeto():  # just hide; tasks keep running
+            evt.Veto()
+            self.hide()
         else:
-            self.Destroy()
+            self.timer.Stop()
+            evt.Skip()
 
 
 class BookmarksDialog(wx.Dialog):
@@ -1295,7 +1724,11 @@ class LibraryPanel(wx.Panel):
         return text
 
     def start_scan(self, announce_result=False):
-        if not self or self.scanning:
+        if not self:
+            return
+        if self.scanning:
+            if announce_result:
+                announce("The library is already being scanned. Press Control J to see its progress.")
             return
         all_folders = list(self.frame.settings["library_folders"])
         folders = [f for f in all_folders if os.path.isdir(f)]
@@ -1306,67 +1739,126 @@ class LibraryPanel(wx.Panel):
         self.rescan_btn.Disable()
         self.status.SetLabel("Scanning library...")
         if announce_result:
-            announce("Scanning library")
+            announce("Scanning library. Press Control J to see progress.")
         old = dict(self.tracks)
-
         old_playlists = list(self.playlists)
+        # The automatic check at start-up only beeps if it takes a while.
+        job = Job("Library scan", "scan", quiet_seconds=0 if announce_result else 3)
+        jobs = self.frame.jobs
+        jobs.add(job)
+        jobs.set_running(job, "Starting")
+        last = [0.0]
+
+        def report(percent, status, force=False):
+            now = time.monotonic()
+            if force or now - last[0] >= 0.25:
+                last[0] = now
+                wx.CallAfter(self._scan_report, job, percent, status)
 
         def work():
-            new, playlists, count = {}, set(), 0
+            new, playlists = {}, set()
             for path, info in old.items():
                 if any(os.path.normcase(path).startswith(k) for k in offline):
                     new[path] = info
             playlists.update(p for p in old_playlists
                              if any(os.path.normcase(p).startswith(k) for k in offline))
+
+            # Step 1: find every media file in the library folders.
+            candidates = []
             for folder in folders:
                 for root, dirs, files in os.walk(folder):
+                    if job.cancel_event.is_set():
+                        return wx.CallAfter(self._scan_cancelled, job, announce_result)
                     dirs[:] = [d for d in dirs if d.lower() not in SKIP_FOLDERS]
                     for name in files:
                         ext = os.path.splitext(name)[1].lower()
                         path = os.path.join(root, name)
                         if ext in PLAYLIST_EXTS:
                             playlists.add(path)
-                            continue
-                        if ext not in AUDIO_EXTS and ext not in VIDEO_EXTS:
-                            continue
-                        try:
-                            st = os.stat(fs_path(path))
-                        except OSError:
-                            continue
-                        prev = old.get(path)
-                        if prev and prev.get("mtime") == st.st_mtime and prev.get("size") == st.st_size:
-                            new[path] = prev
-                        else:
-                            info = read_track_info(path)
-                            info.update(mtime=st.st_mtime, size=st.st_size,
-                                        added=prev.get("added", time.time()) if prev else time.time())
-                            new[path] = info
-                        count += 1
-                        if count % 250 == 0:
-                            wx.CallAfter(self._scan_progress, count)
-                        if count % 25 == 0:
-                            time.sleep(0.001)  # stay responsive while scanning
+                        elif ext in AUDIO_EXTS or ext in VIDEO_EXTS:
+                            candidates.append(path)
+                    report(None, f"Looking for media files in {folder}: "
+                                 f"{len(candidates):,} found so far")
+
+            # Step 2: check each file, and read the tags of new or changed ones.
+            total, changed = len(candidates), 0
+            for n, path in enumerate(candidates, 1):
+                if job.cancel_event.is_set():
+                    return wx.CallAfter(self._scan_cancelled, job, announce_result)
+                try:
+                    st = os.stat(fs_path(path))
+                except OSError:
+                    continue
+                prev = old.get(path)
+                if prev and prev.get("mtime") == st.st_mtime and prev.get("size") == st.st_size:
+                    new[path] = prev
+                    doing = ""
+                else:
+                    doing = f" Reading tags: {os.path.basename(path)}"
+                    info = read_track_info(path)
+                    info.update(mtime=st.st_mtime, size=st.st_size,
+                                added=prev.get("added", time.time()) if prev else time.time())
+                    new[path] = info
+                    changed += 1
+                report(n * 100 // max(1, total),
+                       f"Checking files: {n:,} of {total:,}. {changed:,} new or changed.{doing}")
+                if n % 25 == 0:
+                    time.sleep(0.001)  # stay responsive while scanning
+
+            # Step 3: save.
+            removed = len([p for p in old if p not in new])
+            report(100, "Saving the library", force=True)
             playlists = sorted(playlists, key=lambda p: os.path.basename(p).lower())
             save_library_cache(new, playlists)
-            wx.CallAfter(self._scan_done, new, playlists, announce_result)
+            summary = (f"Finished. {total:,} files checked, {changed:,} new or changed, "
+                       f"{removed:,} removed.")
+            wx.CallAfter(self._scan_done, job, new, playlists, announce_result, summary)
 
-        threading.Thread(target=work, daemon=True).start()
+        def safe_work():
+            try:
+                work()
+            except Exception as e:
+                wx.CallAfter(self._scan_failed, job, str(e))
 
-    def _scan_progress(self, count):
-        if self:
-            self.status.SetLabel(f"Scanning library: {count} files checked...")
+        threading.Thread(target=safe_work, daemon=True).start()
 
-    def _scan_done(self, tracks, playlists, announce_result):
+    def _scan_report(self, job, percent, status):
         if not self:
             return
+        self.frame.jobs.update(job, percent, status)
+        self.status.SetLabel("Scanning library: " + job.display())
+
+    def _scan_finished(self):
         self.scanning = False
         self.rescan_btn.Enable()
+
+    def _scan_cancelled(self, job, announce_result):
+        if not self:
+            return
+        self._scan_finished()
+        self.update_status()
+        self.frame.jobs.finish(job, "cancelled", "Cancelled. The library wasn't changed.")
+        announce("Library scan cancelled")
+
+    def _scan_failed(self, job, error):
+        if not self:
+            return
+        self._scan_finished()
+        self.update_status()
+        self.frame.jobs.finish(job, "failed", f"Failed: {error}", error)
+        announce("The library scan failed. Press Control J for details.")
+
+    def _scan_done(self, job, tracks, playlists, announce_result, summary):
+        if not self:
+            return
+        self._scan_finished()
         changed = (set(tracks) != set(self.tracks) or playlists != self.playlists
                    or any(tracks[p] is not self.tracks.get(p) for p in tracks))
         self.tracks, self.playlists = tracks, playlists
         if changed:
             self.refresh_view(keep_position=True)
         text = self.update_status()
+        self.frame.jobs.finish(job, "done", summary)
         if announce_result:
             announce(f"Library updated. {text}")
 
@@ -1613,6 +2105,7 @@ class PlayerFrame(wx.Frame):
         self.last_chapter = None
         self.sleep = None  # active sleep timer, if any
         self.fade_volume = None  # volume to restore after the sleep timer fades out
+        self.jobs = JobManager(self)  # background conversions and library scans
 
         self._build_menu()
         self._build_controls()
@@ -1702,6 +2195,12 @@ class PlayerFrame(wx.Frame):
         self._add(view_menu, "&Library\tCtrl+2", lambda e: self.show_page(1))
         self._add(view_menu, "&Rescan library", lambda e: self.library.start_scan(announce_result=True))
         self._add(view_menu, "Library &folders...", lambda e: self.library.on_folders(None))
+        view_menu.AppendSeparator()
+        self._add(view_menu, "Progress &window\tCtrl+J", lambda e: self.jobs.show_window())
+        self._add(view_menu, "&Speak progress\tCtrl+Shift+J", lambda e: self.speak(self.jobs.summary()))
+        item = view_menu.AppendCheckItem(wx.ID_ANY, "Progress &beeps when NVDA is running")
+        item.Check(bool(self.settings["progress_beeps"]))
+        self.Bind(wx.EVT_MENU, self.on_toggle_progress_beeps, item)
 
         bar.Append(file_menu, "&File")
         bar.Append(view_menu, "&View")
@@ -2391,20 +2890,57 @@ class PlayerFrame(wx.Frame):
                           "FFmpeg and add it to your PATH.", "FFmpeg not found", wx.ICON_ERROR)
             return
         item = self.current
-        source = item["path"] if item else ""
-        dlg = ConvertDialog(self, ffmpeg, source)
-        dlg.ShowModal()
-        play, path = dlg.play_result, dlg.result_path
+        source = item["path"] if item and not is_url(item["path"]) else ""
+        dlg = ConvertDialog(self, ffmpeg, source, self.jobs.active_destinations())
+        result = dlg.ShowModal()
+        spec = dlg.spec
         dlg.Destroy()
-        if play and path:
-            start = len(self.playlist)
-            new_items = self.items_from_paths([path])
-            self.playlist.extend(new_items)
-            self.refresh_list()
-            self.play_index(start)
-            self.fill_titles(new_items)
+        if result != wx.ID_OK or not spec:
+            return
+        queued = self.jobs.converting is not None
+        self.jobs.start_conversion(spec)
+        name = os.path.basename(spec["src"])
+        if queued:
+            self.speak(f"{name} added to the conversion queue. Press Control J to see progress.")
+        else:
+            self.speak(f"Converting {name} to {spec['label']}. Press Control J to see progress.")
+
+    def play_converted(self, path):
+        if not path or not os.path.exists(path):
+            return self.speak("The converted file isn't there any more")
+        start = len(self.playlist)
+        new_items = self.items_from_paths([path])
+        self.playlist.extend(new_items)
+        self.refresh_list()
+        self.notebook.SetSelection(0)
+        self.Raise()
+        self.play_index(start)
+        self.fill_titles(new_items)
+
+    def on_toggle_progress_beeps(self, evt):
+        self.settings["progress_beeps"] = evt.IsChecked()
+        save_settings(self.settings)
+        self.speak("Progress beeps on" if evt.IsChecked() else "Progress beeps off")
 
     def on_close(self, evt):
+        running = [j for j in self.jobs.jobs if j.kind == "convert" and j.active]
+        if running and evt.CanVeto():
+            count = len(running)
+            if wx.MessageBox(f"{count} conversion{'s are' if count != 1 else ' is'} still running or "
+                             "waiting. If you quit now, unfinished conversions are cancelled.\n\n"
+                             "Quit anyway?", "Conversions in progress",
+                             wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self) != wx.YES:
+                evt.Veto()
+                return
+        self.jobs.cancel_all()
+        for job in running:  # wait for FFmpeg to stop, then remove its unfinished file
+            proc = getattr(job, "proc", None)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                self.jobs.remove_partial(job.spec["dst"])
         self.timer.Stop()
         self.player.stop()
         self.player.release()
